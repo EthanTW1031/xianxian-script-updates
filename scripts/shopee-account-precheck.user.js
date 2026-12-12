@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Shopee 帳號預檢
 // @namespace    local.shopee.account-precheck
-// @version      0.4.9
-// @description  搜尋帳號與封鎖旗標，不發訊息；買家搜尋找不到時改看本次買家訊息並點進對話確認；比對直播檔 UID；無損分開匯出預檢通過與待處理 CSV
+// @version      0.5.0
+// @description  搜尋帳號與封鎖旗標，不發訊息；買家搜尋找不到時改看本次買家訊息並點進對話確認；比對直播檔 UID；無損分開匯出預檢通過與待處理 CSV；第二段查訂單，並打開不是老客人的對話看買家評價與本店訂單數
 // @match        https://seller.shopee.tw/new-webchat/conversations*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -21,6 +21,7 @@
 // 0.4.5 (2026-10-24): rebuilt with the shared chat code from replay 0.2.5 (replay-only search checks); precheck behaviour is the same as 0.4.4.
 // 0.4.6 (2026-10-24): rebuilt with the shared chat code from replay 0.2.6; precheck behaviour is the same as 0.4.4.
 // 0.4.7 (2026-10-24): rebuilt with the shared chat code from replay 0.2.7; precheck does not use the replay message reading or the new scroll-to-latest step, and its own block-flag check (opening a chat when the search result has no blocked flag) is unchanged; precheck behaviour is the same as 0.4.4.
+// 0.5.0 (2026-12-10): stage 2 also opens the chat of every buyer who is not an old customer and records the buyer rating and the lifetime successful-order count of this shop (profileVersion 1). Order classification (queryVersion 4) is unchanged; the control app decides what to do with the rating.
 
 (function(){
 /* BEGIN ETHAN TOOL DOCK V1 */
@@ -1414,7 +1415,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
           place(r.left, r.top);
         });
         const replay = attribute === "data-replay-add-order";
-        const dock = createEthanToolDock({ id: replay ? "replay" : "precheck", label: replay ? "回放" : "預檢", name: replay ? "回放加單" : "帳號預檢", version: replay ? "0.2.7" : "0.4.9", order: replay ? 20 : 10, colour, panel, collapse: $("[data-collapse]") });
+        const dock = createEthanToolDock({ id: replay ? "replay" : "precheck", label: replay ? "回放" : "預檢", name: replay ? "回放加單" : "帳號預檢", version: replay ? "0.3.0" : "0.5.0", order: replay ? 20 : 10, colour, panel, collapse: $("[data-collapse]") });
         const show = (message, error = false) => {
           dock.status(error, "phase1");
           const target = $("[data-status]");
@@ -1469,7 +1470,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
       var blockCheck = require_precheck_block_check();
       var { problem, safeMessage } = require_util();
       var { mountPanel, gmAdapter } = require_panel();
-      var VERSION = "0.4.9";
+      var VERSION = "0.5.0";
       async function initPrecheck(onFormalSuccess = async () => {
       }, { validation = false } = {}) {
         const gm = gmAdapter(), memory = /* @__PURE__ */ new Map(), repoGm = validation ? { get: async (k, d) => k === storage2.STORE.blacklist ? gm.get(k, d) : memory.has(k) ? structuredClone(memory.get(k)) : d, set: async (k, v) => {
@@ -2108,6 +2109,139 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     }
   });
 
+  // chat/src/buyer-rating.cjs
+  var require_buyer_rating = __commonJS({
+    "chat/src/buyer-rating.cjs"(exports, module) {
+      "use strict";
+      var chat2 = require_chat_runtime();
+      var blockCheck2 = require_precheck_block_check();
+      var { problem, safeUid } = require_util();
+      var PROFILE_VERSION = 1;
+      var MINIMUM_RATING = 4.8;
+      var LIMITS = Object.freeze({ attempts: 2, profileMs: 12e3, freshMs: 6e3, maxAgeMs: 864e5, retryDelayMs: 2e3, minGapMs: 1500, maxGapMs: 3e3, lockRetries: 10, pauseAfter: 3 });
+      var UNREADABLE = /* @__PURE__ */ new Set(["BLOCK_CHECK_FAILED", "PROFILE_UNREADABLE", "PROFILE_INVALID", "PROFILE_SWITCHED", "PROFILE_NOT_FOUND", "PROFILE_CHAT_BLOCKED"]);
+      var object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+      var count = (value) => Number.isSafeInteger(value) && value >= 0;
+      function shownRating(value) {
+        return Number(value.toFixed(1));
+      }
+      function ratingReason(profile) {
+        if (profile?.status !== "read") return "rating_unavailable";
+        if (profile.rating === 0) return "rating_none";
+        return shownRating(profile.rating) < MINIMUM_RATING ? "rating_below" : null;
+      }
+      function readProfile(state, uid, shopId, { openedAt, now, acceptCached }) {
+        const id = state?.conversationReducer?.currentConversationId, conversation = state?.entityReducer?.conversations?.[id];
+        if (!object(conversation) || conversation.to_id !== uid) throw problem("PROFILE_SWITCHED", "讀評價時對話被切到別位客人。");
+        const user = state.entityReducer?.users?.[uid], statistics = state.userRelatedReducer?.shopStatisticsMap?.[`${uid}-${shopId}`];
+        if (!object(user) || !object(statistics)) return null;
+        const stored = user.storedTimestamp;
+        if (!Number.isFinite(stored)) throw problem("PROFILE_INVALID", "聊聊的買家資料沒有更新時間。");
+        if (stored < openedAt && !(acceptCached && now - stored <= LIMITS.maxAgeMs)) return null;
+        if (user.id !== uid || typeof user.rating !== "number" || !Number.isFinite(user.rating) || user.rating < 0 || user.rating > 5) throw problem("PROFILE_INVALID", "聊聊的買家評價格式不正確。");
+        if (!count(statistics.successful_count) || !count(statistics.unsuccessful_count)) throw problem("PROFILE_INVALID", "聊聊的本店訂單數格式不正確。");
+        return { status: "read", uid: String(uid), rating: user.rating, shownRating: shownRating(user.rating), successfulCount: statistics.successful_count, unsuccessfulCount: statistics.unsuccessful_count };
+      }
+      async function openBuyer(runtime, person, stop) {
+        const uid = String(person.uid || ""), source = uid ? { kind: "one", uid, values: [uid], invalidRows: [] } : { kind: "none", uid: null, values: [], invalidRows: [] };
+        const result = await blockCheck2.createPrecheckEngine({ runtime, stop })(person.account, source);
+        if (result.status === "chatBlocked") throw problem("PROFILE_CHAT_BLOCKED", "聊聊已封鎖這位客人。");
+        if (result.status !== "found") throw problem("PROFILE_NOT_FOUND", result.detail || "聊聊找不到這位客人。");
+        let opened = result.diagnostic.openedUid;
+        if (!result.diagnostic.openAttempted) {
+          const match = result.conversation, checked = await blockCheck2.createBlockChecker({ stop })(match);
+          if (checked.is_blocked) throw problem("PROFILE_CHAT_BLOCKED", "聊聊已封鎖這位客人。");
+          opened = match.to_id;
+        }
+        if (!safeUid(opened) || uid && String(opened) !== uid) throw problem("PROFILE_NOT_FOUND", "打開的對話 UID 對不上這位客人。");
+        return opened;
+      }
+      async function readBuyerRating({ runtime, person, shopId, stop = () => false, open = openBuyer }) {
+        const names = [person.account, ...person.aliases || []].filter((name, index, all) => name && all.indexOf(name) === index);
+        let last = null;
+        for (let attempt = 0; attempt < LIMITS.attempts; attempt++) {
+          if (attempt) await chat2.sleep(LIMITS.retryDelayMs, stop);
+          for (const account of names) {
+            try {
+              const openedAt = Date.now(), uid = await open(runtime, { ...person, account }, stop), startedAt = Date.now(), store = chat2.findStore();
+              if (!store) throw problem("STORE", "找不到聊聊資料，已停止。");
+              const profile = await chat2.wait(() => {
+                const now = Date.now();
+                return readProfile(store.getState(), uid, shopId, { openedAt, now, acceptCached: now - startedAt >= LIMITS.freshMs });
+              }, LIMITS.profileMs, stop, "PROFILE_UNREADABLE", "打開對話後讀不到評價或本店訂單數。");
+              return { ...profile, checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
+            } catch (error) {
+              if (!UNREADABLE.has(error?.code)) throw error;
+              last = error;
+            }
+          }
+        }
+        return failedProfile(last?.code);
+      }
+      function failedProfile(code) {
+        return { status: "failed", failureReason: String(code || "PROFILE_UNREADABLE"), checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
+      }
+      function needsProfile(buyer) {
+        return buyer.rawType !== "old" && !buyer.profile;
+      }
+      function recordProfile(cache, buyer, profile) {
+        const retried = new Set(cache.profileRetried || []), prior = Array.isArray(cache.recentProfileFailures) ? cache.recentProfileFailures : [];
+        buyer.profile = profile;
+        if (profile.status === "read") cache.recentProfileFailures = [];
+        else if (!retried.has(buyer.account)) cache.recentProfileFailures = [...prior.filter((name) => name !== buyer.account), buyer.account];
+        if ((cache.recentProfileFailures || []).length < LIMITS.pauseAfter) return;
+        const again = cache.recentProfileFailures;
+        for (const row of cache.buyers) if (again.includes(row.account)) delete row.profile;
+        cache.profileRetried = [.../* @__PURE__ */ new Set([...retried, ...again])];
+        cache.recentProfileFailures = [];
+        throw problem("PROFILE_BATCH", `連續 ${LIMITS.pauseAfter} 位讀不到評價，已暫停；請看聊聊頁面是否正常（必要時按 F5 重新整理、重新選檔接續），再按「查詢／繼續查」。`);
+      }
+      async function withChatLock(action, stop) {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await chat2.withLock(action);
+          } catch (error) {
+            if (error?.code !== "LOCK" || attempt >= LIMITS.lockRetries) throw error;
+            await chat2.sleep(500, stop);
+          }
+        }
+      }
+      async function readMissingRatings({ cache, stop, save, current, onProgress, read = readBuyerRating, random = Math.random }) {
+        const missing = cache.buyers.filter(needsProfile);
+        if (!missing.length) return;
+        await withChatLock(async () => {
+          const runtime = chat2.createChatRuntime({ stop, allowConversation: false });
+          await runtime.ready(false);
+          for (let index = 0; index < missing.length; index++) {
+            const buyer = missing[index];
+            chat2.safe(stop);
+            await current();
+            onProgress(index + 1, missing.length, buyer.account);
+            const profile = await read({ runtime, person: buyer, shopId: cache.shopId, stop });
+            chat2.safe(stop);
+            await current();
+            try {
+              recordProfile(cache, buyer, profile);
+            } finally {
+              await save();
+            }
+            if (index < missing.length - 1) await chat2.sleep(LIMITS.minGapMs + Math.floor(random() * (LIMITS.maxGapMs - LIMITS.minGapMs + 1)), stop);
+          }
+          try {
+            await runtime.cleanup();
+          } catch (error) {
+            if (error.code === "STOP") throw error;
+          }
+        }, stop);
+      }
+      function summarize(buyers) {
+        const rest = buyers.filter((b) => b.rawType !== "old"), history = rest.filter((b) => b.profile?.status === "read" && b.profile.successfulCount > 0), others = rest.filter((b) => !history.includes(b)), low = others.map((b) => ({ account: b.account, rawType: b.rawType, rating: b.profile?.shownRating, reason: ratingReason(b.profile) })).filter((b) => b.reason && b.rawType !== "unclaimed");
+        return { history: history.map((b) => ({ account: b.account, successfulCount: b.profile.successfulCount })), low, unavailable: rest.filter((b) => b.profile?.status !== "read").map((b) => b.account) };
+      }
+      module.exports = { PROFILE_VERSION, MINIMUM_RATING, LIMITS, UNREADABLE, shownRating, ratingReason, readProfile, openBuyer, readBuyerRating, failedProfile, needsProfile, recordProfile, readMissingRatings, summarize };
+    }
+  });
+
   // chat/src/buyer-phase.cjs
   var require_buyer_phase = __commonJS({
     "chat/src/buyer-phase.cjs"(exports, module) {
@@ -2115,6 +2249,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
       var { identities, digest, fail } = require_buyer_types();
       var { createApi, queryBuyer, PACING, waitStopped } = require_buyer_orders();
       var { createCooldownStore, recordBuyerOutcome } = require_buyer_query_guard();
+      var ratings = require_buyer_rating();
       var POLICY = 1;
       var QUERY_VERSION = 4;
       var LOCK = "shopee-buyer-orders-v1";
@@ -2138,16 +2273,16 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
         if (summary.unchecked) fail("PHASE1", "第一段仍有待查買家");
         const accepted = new Set(state.queue.items.filter((p) => ["found", "manualSent", "sent"].includes(core2.itemState(state.queue, saved.records, p))).map((p) => p.account));
         const source = identities(state.entry.text, accepted), records = state.queue.items.map((p) => [p.account, core2.itemState(state.queue, saved.records, p), saved.records[core2.recordKey(state.queue.batchId, p.account)] || null]);
-        return { ...source, shopId: pageShopId(), sourceHash: state.entry.hash, batchId: state.queue.batchId, sourceTool: "precheck", sourceVersion: "0.4.9", snapshotFingerprint: await digest(JSON.stringify([state.entry.hash, state.queue.batchId, records, source])) };
+        return { ...source, shopId: pageShopId(), sourceHash: state.entry.hash, batchId: state.queue.batchId, sourceTool: "precheck", sourceVersion: "0.5.0", snapshotFingerprint: await digest(JSON.stringify([state.entry.hash, state.queue.batchId, records, source])) };
       }
       async function replaySnapshot(state, core2) {
         if (state.running || state.stop || !state.result?.canExport) fail("PHASE1", "回放尚無正式可匯出結果");
         const csv = core2.ordersCsv(state.result), source = identities(csv);
-        return { ...source, shopId: pageShopId(), sourceHash: await digest(csv), batchId: state.config.sessionId, sourceTool: "replay", sourceVersion: "0.2.10", snapshotFingerprint: await digest(JSON.stringify([source, csv])) };
+        return { ...source, shopId: pageShopId(), sourceHash: await digest(csv), batchId: state.config.sessionId, sourceTool: "replay", sourceVersion: "0.3.0", snapshotFingerprint: await digest(JSON.stringify([source, csv])) };
       }
       function mountPhase({ ui: ui2, getSnapshot, gm, automatic }) {
         const box = document.createElement("section");
-        box.innerHTML = "<hr><strong>第二段：買家訂單分類</strong><p data-buyer-status>第一段完成後查詢；不操作聊聊。</p><button data-buyer-start>查詢／繼續查</button> <button data-buyer-requery>重新查第二段</button> <button data-buyer-stop>停止第二段</button> <button data-buyer-fallback>確實無法查詢，採用失敗處理</button> <button data-buyer-export>匯出買家類型名單</button>";
+        box.innerHTML = "<hr><strong>第二段：買家訂單分類</strong><p data-buyer-status>第一段完成後，先在背景查訂單；查完再打開「不是老客人」的對話，看買家評價和在本店買過幾筆（對話會變已讀，不發訊息）。看評價時請不要操作這個聊聊頁。</p><button data-buyer-start>查詢／繼續查</button> <button data-buyer-requery>重新查第二段</button> <button data-buyer-rerate>重讀「評價讀不到」的人</button> <button data-buyer-stop>停止第二段</button> <button data-buyer-fallback>確實無法查詢，採用失敗處理</button> <button data-buyer-export>匯出買家類型名單</button>";
         ui2.$("[data-log]").before(box);
         const $ = (s) => box.querySelector(s), status = $("[data-buyer-status]");
         let running = false, stopped = false, result = null, binding = null, cache = null, cooldownStore = null;
@@ -2195,6 +2330,16 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
           if (!Array.isArray(d.index_list) || !d.index_list.length) fail("SHOP_UNKNOWN", "無法確認賣場身分，未產生名單");
           for (const i of d.index_list) api.checkShop(i.shop_id);
         }
+        function ratingText(buyers) {
+          const s = ratings.summarize(buyers), list = (rows) => rows.join("、") || "無";
+          const below = s.low.filter((b) => b.reason === "rating_below"), none = s.low.filter((b) => b.reason === "rating_none");
+          return `
+聊聊顯示在本店買過、改算老客人 ${s.history.length}：${list(s.history.map((b) => `${b.account}（${b.successfulCount} 筆）`))}
+評價未達 4.8：${list(below.map((b) => `${b.account}（${b.rating.toFixed(1)}）`))}
+沒有評價：${list(none.map((b) => b.account))}
+評價讀不到：${list(s.unavailable)}${s.unavailable.length ? "（要再讀一次，請按下面的「重讀…」按鈕，再重新匯出）" : ""}
+評價規則從控貨助手「有看評價的新期別」才開始算；之前開的期別照原本規則。`;
+        }
         async function work(fallback = false) {
           if (running) return;
           running = true;
@@ -2212,7 +2357,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
                 const snap = await current();
                 binding = snap;
                 const previous = await gm.get("buyer-types:cache:v1", null);
-                cache = previous?.snapshotFingerprint === snap.snapshotFingerprint && previous.policyVersion === POLICY && previous.queryVersion === QUERY_VERSION ? previous : { ...snap, policyVersion: POLICY, queryVersion: QUERY_VERSION, shopId: snap.shopId || null, buyers: [], jobId: crypto.randomUUID(), startedAt: (/* @__PURE__ */ new Date()).toISOString() };
+                cache = previous?.snapshotFingerprint === snap.snapshotFingerprint && previous.policyVersion === POLICY && previous.queryVersion === QUERY_VERSION && previous.profileVersion === ratings.PROFILE_VERSION ? previous : { ...snap, policyVersion: POLICY, queryVersion: QUERY_VERSION, profileVersion: ratings.PROFILE_VERSION, shopId: snap.shopId || null, buyers: [], jobId: crypto.randomUUID(), startedAt: (/* @__PURE__ */ new Date()).toISOString() };
                 if (snap.shopId && cache.shopId && snap.shopId !== cache.shopId) fail("SHOP_CHANGED", "賣場身分改變，請重新做第一段");
                 const cooldown = await cooldownStore.read(), notBefore = Math.max(cache.retryNotBefore || 0, cooldown?.untilMs || 0);
                 if (cooldown?.untilMs > Date.now() && cooldown.failureReason) cache.pauseFailureReason = cooldown.failureReason;
@@ -2242,15 +2387,22 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
                   recordBuyerOutcome(cache, buyer, found);
                   await save();
                 }
+                if (fallback) {
+                  for (const buyer of cache.buyers.filter(ratings.needsProfile)) buyer.profile = ratings.failedProfile(cache.pauseFailureReason || "NOT_READ");
+                  await save();
+                } else await ratings.readMissingRatings({ cache, stop: () => stopped, save, current, onProgress: (done, total, account) => {
+                  ui2.setBadge?.({ phase: "phase2", running: true, done, total });
+                  show("看評價 " + done + "／" + total + "：" + account + "（會打開對話、變已讀；請不要操作這個聊聊頁）");
+                } });
                 if (stopped) fail("STOP", "第二段已停止");
                 await current();
-                result = { schemaVersion: 1, policyVersion: POLICY, queryVersion: QUERY_VERSION, queryPacing: PACING, queryTiming: api.getTimings(), shopId: cache.shopId, sourceSession: snap.sourceSession, sourceTool: snap.sourceTool, sourceVersion: snap.sourceVersion, sourceHash: snap.sourceHash, batchId: snap.batchId, snapshotFingerprint: snap.snapshotFingerprint, jobId: cache.jobId, startedAt: cache.startedAt, completedAt: (/* @__PURE__ */ new Date()).toISOString(), buyers: cache.buyers };
+                result = { schemaVersion: 1, policyVersion: POLICY, queryVersion: QUERY_VERSION, profileVersion: ratings.PROFILE_VERSION, queryPacing: PACING, queryTiming: api.getTimings(), shopId: cache.shopId, sourceSession: snap.sourceSession, sourceTool: snap.sourceTool, sourceVersion: snap.sourceVersion, sourceHash: snap.sourceHash, batchId: snap.batchId, snapshotFingerprint: snap.snapshotFingerprint, jobId: cache.jobId, startedAt: cache.startedAt, completedAt: (/* @__PURE__ */ new Date()).toISOString(), buyers: cache.buyers.map((b) => ({ ...b, profile: b.rawType === "old" ? null : b.profile })) };
                 ui2.setBadge?.({ phase: "phase2", outcome: "complete" });
                 const n = (t) => result.buyers.filter((b) => b.rawType === t).length;
                 show(`老客人 ${n("old")}、新客人 ${n("new")}（其中查詢失敗 ${result.buyers.filter((b) => b.queryFailed).length}）、上一筆還沒取貨 ${n("pending")}、曾逾期未取件 ${n("unclaimed")}
 已略過 UID 與帳號皆空的卡片 ${result.buyers.reduce((n2, b) => n2 + (b.unattributedCards || 0), 0)} 張（依每位查詢觀察次數加總）
 此為查詢分類；可配件數以控貨助手本期判定為準。
-曾逾期未取件：${result.buyers.filter((b) => b.rawType === "unclaimed").map((b) => b.account).join("、") || "無"}`);
+曾逾期未取件：${result.buyers.filter((b) => b.rawType === "unclaimed").map((b) => b.account).join("、") || "無"}${ratingText(result.buyers)}`);
               } catch (error) {
                 await persistPause(error);
                 throw error;
@@ -2284,8 +2436,24 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
             show(e.message, true);
           }
         });
+        $("[data-buyer-rerate]").addEventListener("click", async () => {
+          if (running) return;
+          try {
+            const snap = await current(), saved = await gm.get("buyer-types:cache:v1", null);
+            if (saved?.snapshotFingerprint !== snap.snapshotFingerprint || saved.profileVersion !== ratings.PROFILE_VERSION || !Array.isArray(saved.buyers)) fail("NOT_READY", "這一批還沒有第二段結果，請先按「查詢／繼續查」。");
+            const failed = saved.buyers.filter((b) => b.profile?.status === "failed");
+            if (!failed.length) fail("NOT_READY", "這一批沒有讀不到評價的買家。");
+            for (const b of failed) delete b.profile;
+            saved.profileRetried = [];
+            saved.recentProfileFailures = [];
+            await gm.set("buyer-types:cache:v1", saved);
+            await work();
+          } catch (e) {
+            show(e.message, true);
+          }
+        });
         $("[data-buyer-fallback]").addEventListener("click", () => {
-          if (confirm("確定已嘗試恢復仍無法完成？未查完者將保留查詢失敗標記，由控貨助手依本期規則與歷史限制計算可配件數；已完成結果保留，既有限制不會放寬。")) work(true);
+          if (confirm("確定已嘗試恢復仍無法完成？還沒讀到評價的新帳號會當成「評價讀不到」，有看評價的期別這一場是 0 件。未查完者將保留查詢失敗標記，由控貨助手依本期規則與歷史限制計算可配件數；已完成結果保留，既有限制不會放寬。")) work(true);
         });
         $("[data-buyer-export]").addEventListener("click", async () => {
           try {

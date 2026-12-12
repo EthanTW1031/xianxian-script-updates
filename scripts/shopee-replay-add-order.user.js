@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Shopee 回放加單
 // @namespace    local.shopee.replay-add-order
-// @version      0.2.11
+// @version      0.3.0
 // @description  只讀聊聊回放加單，使用直播解析器，選 JAMBO 匯出檔讀商品清單，輸出獨立回放 CSV 與核對清單
 // @match        https://seller.shopee.tw/new-webchat/conversations*
 // @grant        GM_getValue
@@ -23,6 +23,7 @@
 // 0.2.7 (2026-10-24, real page): a chat opened at the first unread message can stop short of latest_message_id; scroll the message list to the bottom until the latest message is loaded (each scroll must bring new messages, read messages must not change, at most 30 scrolls), then read older messages as before. Ethan asked Claude to change it.
 // 0.2.8 (2026-10-24): control app 0.1.17 maps XNN back to the JAMBO code 預NN automatically; the 預NN note now says so instead of asking staff to fix the file first.
 // 0.2.9 isolated candidate (2026-10-25): wait up to 10 seconds for the current conversation message UI; re-check conversation and loaded message IDs on every retry; stop on identity changes, content changes, security checks or timeout.
+// 0.3.0 (2026-12-10): same stage-2 rating step as precheck 0.5.0 (profileVersion 1); replay message reading is unchanged.
 /* ===== BEGIN ExcelJS 4.4.0 (MIT License, https://github.com/exceljs/exceljs) — verbatim dist/exceljs.min.js, sha256 7e49da68588e250dbb8bba190d2caa8ab3787cc0284bda1d8b2f805c4df742c9 ===== */
 const __REPLAY_EXCELJS__=(function(){var module={exports:{}},exports=module.exports,define;
 /*! ExcelJS 19-10-2023 */
@@ -1196,7 +1197,7 @@ ${lines.join("\n")}`;
           place(r.left, r.top);
         });
         const replay = attribute === "data-replay-add-order";
-        const dock = createEthanToolDock({ id: replay ? "replay" : "precheck", label: replay ? "回放" : "預檢", name: replay ? "回放加單" : "帳號預檢", version: replay ? "0.2.11" : "0.4.7", order: replay ? 20 : 10, colour, panel, collapse: $("[data-collapse]") });
+        const dock = createEthanToolDock({ id: replay ? "replay" : "precheck", label: replay ? "回放" : "預檢", name: replay ? "回放加單" : "帳號預檢", version: replay ? "0.3.0" : "0.5.0", order: replay ? 20 : 10, colour, panel, collapse: $("[data-collapse]") });
         const show = (message, error = false) => {
           dock.status(error, "phase1");
           const target = $("[data-status]");
@@ -1248,7 +1249,7 @@ ${lines.join("\n")}`;
       var chat2 = require_chat_runtime();
       var { problem, safeMessage } = require_util();
       var { mountPanel, gmAdapter } = require_panel();
-      var VERSION = "0.2.11";
+      var VERSION = "0.3.0";
       var STORE = Object.freeze({ config: "replay:config:v1", panelPosition: "replay:panel-position:v1" });
       async function initReplay(core2, jambo2, onFormalSuccess = async () => {
       }) {
@@ -2056,6 +2057,518 @@ ${config.codes.length} 個商品（${config.codes[0]}～${config.codes.at(-1)}�
     }
   });
 
+  // src/precheck-block-check.cjs
+  var require_precheck_block_check = __commonJS({
+    "src/precheck-block-check.cjs"(exports, module) {
+      "use strict";
+      var chat2 = require_chat_runtime();
+      var { problem, norm, decimal, safeUid } = require_util();
+      var object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+      function fiberOf(node) {
+        const key = Object.keys(node || {}).find((k) => k.startsWith("__reactFiber$"));
+        return key ? node[key] : null;
+      }
+      function ownEntityInProps(node, predicate, maxDepth = 12) {
+        let f = fiberOf(node);
+        for (let depth = 0; f && depth < maxDepth; depth++, f = f.return) {
+          const props = f.memoizedProps;
+          const scan = (v, n) => {
+            if (!object(v) || n > 2 || typeof v.getState === "function") return false;
+            if (predicate(v)) return true;
+            return Object.keys(v).filter((k) => !["store", "children", "ref"].includes(k)).some((k) => {
+              const child = v[k];
+              return object(child) && scan(child, n + 1);
+            });
+          };
+          if (scan(props, 0)) return true;
+        }
+        return false;
+      }
+      function columnRoot(input) {
+        const ir = input.getBoundingClientRect();
+        let n = input.parentElement;
+        for (let d = 0; n && d < 10; d++, n = n.parentElement) {
+          const r = n.getBoundingClientRect();
+          if (r.width >= ir.width && r.width <= 700 && r.height >= 180) return n;
+        }
+        throw problem("BLOCK_CHECK_FAILED", "找不到左側搜尋清單。");
+      }
+      function classifyForPrecheck(results, account) {
+        const base = chat2.classifyUser(results, account);
+        if (base.code !== "IDENTITY_INVALID") return base;
+        const exact = results.filter((r2) => r2.to_name === account);
+        const r = exact[0];
+        if (exact.length !== 1 || !safeUid(r.to_id) || typeof r.id !== "string" || !r.id) return base;
+        if (decimal(r.id) && typeof r.is_blocked === "boolean") return base;
+        return { status: "needsBlockCheck", code: "BLOCK_FLAG_MISSING", detail: "搜尋結果沒有封鎖欄位，要點進對話確認。", match: { id: r.id, to_name: r.to_name, to_id: r.to_id } };
+      }
+      function createBlockChecker({ stop = () => false, timeout = chat2.LIMITS.conversation } = {}) {
+        return async function checkBlocked(match) {
+          if (!object(match) || typeof match.to_name !== "string" || !match.to_name || !safeUid(match.to_id) || typeof match.id !== "string" || !match.id) throw problem("BLOCK_CHECK_FAILED", "搜尋結果的帳號或 UID 不完整。");
+          const input = chat2.inputElement(), store = chat2.findStore(input);
+          if (!store) throw problem("STORE", "找不到聊聊資料，已停止。");
+          const nodes = [...columnRoot(input).querySelectorAll("div,li,span,p")].filter((e) => chat2.visible(e) && !e.closest(chat2.PANELS) && norm(e.textContent) === match.to_name && ownEntityInProps(e, (v) => v.id === match.id && v.to_name === match.to_name && v.to_id === match.to_id));
+          nodes.sort((a, b) => {
+            const x = a.getBoundingClientRect(), y = b.getBoundingClientRect();
+            return x.width * x.height - y.width * y.height;
+          });
+          if (!nodes.length) throw problem("BLOCK_CHECK_FAILED", "搜尋結果的畫面對不上這位買家。");
+          chat2.safe(stop);
+          try {
+            activateMessage({ node: nodes[0], root: columnRoot(input), predicate: (v) => v.id === match.id && v.to_name === match.to_name && v.to_id === match.to_id });
+          } catch (error) {
+            if (error.code !== "RESCUE_OPEN_FAILED") throw error;
+            throw problem("BLOCK_CHECK_FAILED", error.message);
+          }
+          return chat2.wait(() => {
+            const state = store.getState(), id = state.conversationReducer?.currentConversationId;
+            if (!decimal(id)) return null;
+            const c = state.entityReducer?.conversations?.[id];
+            if (!object(c) || c.to_id !== match.to_id) return null;
+            if (c.to_name !== match.to_name || c.id !== void 0 && c.id !== id) throw problem("BLOCK_CHECK_FAILED", "打開的對話和搜尋的帳號對不上。");
+            return typeof c.is_blocked === "boolean" ? { conversationId: id, is_blocked: c.is_blocked } : null;
+          }, timeout, stop, "BLOCK_CHECK_FAILED", "點進對話後讀不到封鎖狀態。");
+        };
+      }
+      var NO_UID_NOTE = "（直播檔沒有 UID，沒有比對）";
+      var UID_GATED = /* @__PURE__ */ new Set(["FOUND", "CHAT_BLOCKED", "BLOCK_FLAG_MISSING", "NO_EXACT_MATCH"]);
+      var unwrapUid = (value) => {
+        const s = String(value ?? "").trim(), m = s.match(/^="((?:[^"]|"")*)"$/u);
+        return m ? m[1].replaceAll('""', '"') : s;
+      };
+      function sourceIdentities(entry) {
+        const collected = /* @__PURE__ */ new Map();
+        for (const r of entry.records.slice(1)) {
+          if (!r.account || r.fields[13]?.trim() === "inactiveCode" || !r.fields.some((v) => String(v).trim())) continue;
+          const p = collected.get(r.account) || { values: /* @__PURE__ */ new Set(), invalidRows: [] };
+          const uid = unwrapUid(r.fields[4]);
+          if (uid) {
+            if (/^[1-9][0-9]*$/u.test(uid)) p.values.add(uid);
+            else p.invalidRows.push(r.row);
+          }
+          collected.set(r.account, p);
+        }
+        return new Map(entry.accounts.map((account) => {
+          const p = collected.get(account) || { values: /* @__PURE__ */ new Set(), invalidRows: [] }, values = [...p.values];
+          return [account, { kind: p.invalidRows.length ? "invalid" : values.length > 1 ? "conflict" : values.length ? "one" : "none", uid: values.length === 1 ? values[0] : null, values, invalidRows: p.invalidRows }];
+        }));
+      }
+      var unconfirmed = (code, detail) => ({ status: "searchUnconfirmed", code, detail });
+      function applySourceUid(base, source) {
+        if (!UID_GATED.has(base.code)) return base;
+        if (source.kind === "invalid") return unconfirmed("SOURCE_UID_INVALID", `直播檔裡這個帳號的 UID 格式不正確（原檔第 ${source.invalidRows.join("、")} 列），請核對抓單原檔。`);
+        if (source.kind === "conflict") return unconfirmed("SOURCE_UID_CONFLICT", "直播檔裡這個帳號有兩個以上不同的 UID，請核對抓單原檔。");
+        if (base.code === "NO_EXACT_MATCH") return source.kind === "none" ? unconfirmed("RESCUE_NO_UID", "買家搜尋沒有完全相同的帳號；直播檔沒有這位的 UID，無法用買家訊息比對身分，請人工核對。") : base;
+        const match = base.conversation || base.match;
+        if (source.kind === "one" && String(match.to_id) !== source.uid) return unconfirmed("UID_MISMATCH", `買家搜尋找到同名帳號，但 UID 和直播檔不同（搜尋：${match.to_id}／直播檔：${source.uid}），可能不是同一個人，請人工核對。`);
+        return base;
+      }
+      function rescueCandidate(rows, account, uid) {
+        const exact = rows.filter((r) => object(r) && r.to_name === account);
+        if (!exact.length) return unconfirmed("RESCUE_NO_MATCH", "本次已載入的買家訊息結果裡，沒有帳號與 UID 都相同的資料，請人工核對。");
+        if (exact.some((r) => !safeUid(r.to_id) || !decimal(r.message_id) || !decimal(r.conversation_id))) return unconfirmed("RESCUE_DATA_INVALID", "本次同名訊息結果的 UID、訊息編號或對話編號格式不完整，無法確認身分，請人工核對。");
+        if (exact.some((r) => String(r.to_id) !== uid)) return unconfirmed("RESCUE_UID_MISMATCH", "買家訊息裡有同名帳號，但 UID 和直播檔不同，請人工核對。");
+        if (new Set(exact.map((r) => r.conversation_id)).size !== 1) return unconfirmed("RESCUE_AMBIGUOUS", "買家訊息裡這位對到不只一個對話，請人工核對。");
+        return { candidates: exact };
+      }
+      var messageProjection = (rows) => rows.map((r) => object(r) ? { to_name: r.to_name, to_id: r.to_id, message_id: r.message_id, conversation_id: r.conversation_id } : null);
+      var scalar = (v) => ["string", "number", "boolean"].includes(typeof v) || v == null ? v : "<invalid>";
+      var stamp = (rows) => JSON.stringify(rows.map((r) => r && [scalar(r.to_name), scalar(r.to_id), scalar(r.message_id), scalar(r.conversation_id)]));
+      var querySequence = 0;
+      function observeMessages(account, stop) {
+        const input = chat2.inputElement(), store = chat2.findStore(input), sequence = ++querySequence;
+        if (!store) throw problem("STORE", "找不到聊聊資料，已停止。");
+        const initialKeyword = store.getState()?.searchReducer?.keyword;
+        let active = true, cleared = false, targetSeen = false, reset = false, resetFilter = null, success = null, pageChanged = false, failure = null, scrollRoot = null;
+        try {
+          scrollRoot = columnRoot(input);
+        } catch (error) {
+          if (error.code !== "BLOCK_CHECK_FAILED") throw error;
+        }
+        const scrolling = () => {
+          if (active && reset) pageChanged = true;
+        };
+        for (const event of ["scroll", "wheel", "touchmove"]) scrollRoot?.addEventListener(event, scrolling, true);
+        function assertCurrent(filter) {
+          chat2.safe(stop);
+          if (chat2.inputElement() !== input || !document.contains(input)) throw problem("SEARCH_INPUT", "搜尋框被替換，已停止。");
+          if (chat2.findStore(input) !== store) throw problem("STORE_CHANGED", "聊聊資料來源已被替換，已停止；請重跑。");
+          const s = store.getState()?.searchReducer;
+          if (!object(s)) throw problem("DATA", "搜尋資料格式不符合預期，已停止。");
+          if (input.value !== account || s.keyword !== account) throw problem("SEARCH_UNRELIABLE", "搜尋關鍵字中途變動，已停止本輪。");
+          if (s.searchFilter !== filter) throw problem("SCOPE", "搜尋範圍中途變動，已停止。");
+          if (failure) throw failure;
+          return s;
+        }
+        function capture() {
+          if (!active) return;
+          try {
+            chat2.safe(stop);
+            if (chat2.inputElement() !== input || !document.contains(input)) throw problem("SEARCH_INPUT", "搜尋框被替換，已停止。");
+            if (chat2.findStore(input) !== store) throw problem("STORE_CHANGED", "聊聊資料來源已被替換，已停止；請重跑。");
+            const s = store.getState()?.searchReducer;
+            if (!object(s)) throw problem("DATA", "搜尋資料格式不符合預期，已停止。");
+            if (s.keyword === "" && (!targetSeen || input.value === "")) {
+              if (reset) pageChanged = true;
+              cleared = true;
+              return;
+            }
+            if (!cleared) return;
+            if (input.value !== account) throw problem("SEARCH_UNRELIABLE", "搜尋關鍵字中途變動，已停止本輪。");
+            if (!targetSeen && (s.keyword === "" || s.keyword === initialKeyword && s.keyword !== account)) return;
+            if (s.keyword !== account) throw problem("SEARCH_UNRELIABLE", "搜尋關鍵字中途變動，已停止本輪。");
+            targetSeen = true;
+            const b = s.searchResult?.message, p = s.pagination?.message;
+            if (!object(b) || !Array.isArray(b.results) || typeof b.status !== "string") return;
+            if (b.status === "" && b.results.length === 0) {
+              if (success) pageChanged = true;
+              reset = true;
+              resetFilter = s.searchFilter;
+              return;
+            }
+            if (!reset || b.status !== "succeed") return;
+            if (resetFilter !== s.searchFilter) {
+              pageChanged = true;
+              return;
+            }
+            if (!object(p) || typeof p.hasMore !== "boolean") return;
+            const rows = messageProjection(b.results), fingerprint = stamp(rows), pagination = JSON.stringify([scalar(p.pageIndex), scalar(p.pageSize), scalar(p.nextOffset), p.hasMore]);
+            if (p.pageIndex !== void 0 && p.pageIndex !== 0 && p.pageIndex !== 1) pageChanged = true;
+            if (rows.length > 20 || p.pageSize !== void 0 && (!Number.isSafeInteger(p.pageSize) || p.pageSize <= 0 || rows.length > p.pageSize)) pageChanged = true;
+            if (success && (success.fingerprint !== fingerprint || success.pagination !== pagination)) pageChanged = true;
+            if (!success) success = { sequence, filter: s.searchFilter, rows, hasMore: p.hasMore, fingerprint, pagination };
+          } catch (error) {
+            failure ??= error;
+          }
+        }
+        const cancel = store.subscribe(capture);
+        if (typeof cancel !== "function") {
+          for (const event of ["scroll", "wheel", "touchmove"]) scrollRoot?.removeEventListener(event, scrolling, true);
+          throw problem("STORE", "聊聊資料訂閱不支援取消，已停止。");
+        }
+        capture();
+        return {
+          input,
+          store,
+          sequence,
+          assertCurrent,
+          async completed(filter, timeout) {
+            return chat2.wait(() => {
+              assertCurrent(filter);
+              capture();
+              if (failure) throw failure;
+              if (pageChanged) throw problem("RESCUE_UNFINISHED", "買家訊息結果已變動或不再是本次第一頁。");
+              const b = store.getState()?.searchReducer?.searchResult?.message;
+              return reset && success && success.sequence === sequence && success.filter === filter && b?.status === "succeed" ? success : null;
+            }, timeout, stop, "RESCUE_UNFINISHED", "買家訊息搜尋沒有確認本次重設與完成。");
+          },
+          verify(candidate, filter) {
+            const s = assertCurrent(filter);
+            capture();
+            if (failure) throw failure;
+            if (pageChanged || !success || s.searchResult?.message?.status !== "succeed") throw problem("RESCUE_UNFINISHED", "買家訊息結果已變動或不再是本次第一頁。");
+            const current = messageProjection(s.searchResult.message.results);
+            if (stamp(current) !== success.fingerprint) throw problem("RESCUE_UNFINISHED", "買家訊息結果已變動。");
+            if (candidate && !current.some((r) => r && r.message_id === candidate.message_id && r.conversation_id === candidate.conversation_id && r.to_name === candidate.to_name && r.to_id === candidate.to_id)) throw problem("RESCUE_UNFINISHED", "所選訊息已不在本次搜尋結果中。");
+          },
+          close() {
+            if (active) {
+              active = false;
+              cancel();
+              for (const event of ["scroll", "wheel", "touchmove"]) scrollRoot?.removeEventListener(event, scrolling, true);
+            }
+          }
+        };
+      }
+      function ownClick(node) {
+        const f = fiberOf(node), key = Object.keys(node || {}).find((k) => k.startsWith("__reactProps$"));
+        return typeof f?.memoizedProps?.onClick === "function" || typeof node[key]?.onClick === "function" || typeof node.onclick === "function";
+      }
+      function clickPoint(node, root) {
+        if (!chat2.visible(node) || !document.contains(node)) return null;
+        const r = node.getBoundingClientRect(), x = r.left + r.width * 0.5, y = r.top + r.height * 0.5;
+        if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return null;
+        for (let n = node.parentElement; n; n = n.parentElement) {
+          const style = getComputedStyle(n);
+          if (/auto|scroll|hidden|clip/u.test(style.overflowY + style.overflowX)) {
+            const c = n.getBoundingClientRect();
+            if (x < c.left || x >= c.right || y < c.top || y >= c.bottom) return null;
+          }
+          if (n === root) break;
+        }
+        const target = document.elementFromPoint(x, y);
+        if (!target || target !== node && !node.contains(target) || target.closest('a,input,textarea,[contenteditable="true"]')) return null;
+        const button = target.closest("button");
+        if (button && button !== node) return null;
+        return { target, x, y };
+      }
+      function messageNode(input, candidates) {
+        const root = columnRoot(input), matches = [];
+        for (const candidate of candidates) {
+          const predicate = (v) => v.message_id === candidate.message_id && v.conversation_id === candidate.conversation_id && v.to_name === candidate.to_name && v.to_id === candidate.to_id;
+          const bound = [...root.querySelectorAll("div,li,span,p,button")].filter((node) => !node.closest(chat2.PANELS) && !node.closest('a,input,textarea,[contenteditable="true"]') && ownClick(node) && ownEntityInProps(node, predicate) && (!node.matches("button") || ownEntityInProps(node, predicate, 1)));
+          const nodes = bound.filter((node) => !bound.some((other) => other !== node && other.contains(node)));
+          for (const node of nodes) {
+            const point = clickPoint(node, root);
+            if (point) matches.push({ node, point, candidate, predicate });
+          }
+        }
+        matches.sort((a, b) => {
+          const x = a.node.getBoundingClientRect(), y = b.node.getBoundingClientRect();
+          return x.width * x.height - y.width * y.height;
+        });
+        if (!matches.length) throw problem("RESCUE_OPEN_FAILED", "沒有可綁定、可見且可點到的訊息搜尋結果。");
+        return { ...matches[0], root };
+      }
+      function activateMessage(bound) {
+        const { node, predicate, root } = bound, point = clickPoint(node, root);
+        if (!point || !ownEntityInProps(node, predicate)) throw problem("RESCUE_OPEN_FAILED", "訊息搜尋結果的節點或綁定已變動。");
+        const { target, x: clientX, y: clientY } = point, mouse = { bubbles: true, cancelable: true, composed: true, clientX, clientY, button: 0, buttons: 1, detail: 1 }, pointer = { ...mouse, pointerId: 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: 0.5 };
+        target.focus?.({ preventScroll: true });
+        const P = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+        for (const [name, C, init2] of [["pointerover", P, pointer], ["mouseover", MouseEvent, mouse], ["pointerdown", P, pointer], ["mousedown", MouseEvent, mouse], ["pointerup", P, { ...pointer, buttons: 0 }], ["mouseup", MouseEvent, { ...mouse, buttons: 0 }], ["click", MouseEvent, { ...mouse, buttons: 0 }]]) {
+          if (name === "click" && (!document.contains(node) || !ownEntityInProps(node, predicate) || clickPoint(node, root)?.target !== target)) throw problem("RESCUE_OPEN_FAILED", "點擊前搜尋列已被替換或遮擋。");
+          target.dispatchEvent(new C(name, init2));
+        }
+      }
+      async function openMessage(bound, observer, filter, uid, stop, timeout, onObserved) {
+        observer.verify(bound.candidate, filter);
+        chat2.safe(stop);
+        observer.close();
+        activateMessage(bound);
+        return chat2.wait(() => {
+          const state = observer.store.getState(), id = state.conversationReducer?.currentConversationId;
+          if (id !== bound.candidate.conversation_id) return null;
+          const c = state.entityReducer?.conversations?.[id];
+          if (!object(c)) return null;
+          onObserved?.(id, c.to_id);
+          if (c.to_name !== bound.candidate.to_name || !safeUid(c.to_id) || String(c.to_id) !== uid || c.id !== void 0 && c.id !== id) throw problem("RESCUE_OPEN_FAILED", "打開的對話編號、帳號或 UID 對不上。");
+          if (typeof c.is_blocked !== "boolean") return null;
+          let current;
+          try {
+            current = chat2.findStore();
+          } catch (error) {
+            if (error.code === "SEARCH_INPUT") return null;
+            throw error;
+          }
+          if (current !== observer.store) throw problem("STORE_CHANGED", "聊聊資料來源已被替換，已停止；請重跑。");
+          return { conversationId: id, to_id: c.to_id, is_blocked: c.is_blocked };
+        }, timeout, stop, "RESCUE_OPEN_FAILED", "點進對話後讀不到可核對的封鎖狀態。");
+      }
+      function createPrecheckEngine({ runtime, stop = () => false, onOpening = () => {
+      }, messageTimeout = 5e3, openTimeout = chat2.LIMITS.conversation } = {}) {
+        const checkBlocked = createBlockChecker({ stop, timeout: openTimeout });
+        return async function check(account, source = { kind: "none", uid: null, values: [], invalidRows: [] }) {
+          const observer = observeMessages(account, stop), diagnostic = { account, route: "user", sourceUid: source.kind === "one" ? source.uid : null, sourceState: source.kind, searchUid: null, searchUids: [], openedUid: null, openAttempted: false, conversationId: null };
+          let result;
+          try {
+            let q;
+            try {
+              q = await runtime.query(account, "user", "all");
+            } catch (error) {
+              if (error.code !== "SEARCH_UNFINISHED") throw error;
+              return { ...unconfirmed("SEARCH_UNFINISHED", "未完成搜尋：沒有看到本次重設與完成，請人工核對後手動重查。"), diagnostic };
+            }
+            observer.assertCurrent(q.filter);
+            const base = classifyForPrecheck(q.results, account), match = base.conversation || base.match;
+            diagnostic.searchUid = match?.to_id ?? null;
+            result = applySourceUid(base, source);
+            if (result.code === "NO_EXACT_MATCH") {
+              diagnostic.route = "message";
+              try {
+                const page = await observer.completed(q.filter, messageTimeout), selected = rescueCandidate(page.rows, account, source.uid);
+                diagnostic.searchUids = [...new Set(page.rows.filter((r) => r?.to_name === account && safeUid(r.to_id)).map((r) => r.to_id))];
+                diagnostic.searchUid = diagnostic.searchUids.length === 1 ? diagnostic.searchUids[0] : null;
+                if (!selected.candidates) {
+                  result = selected;
+                  if (result.code === "RESCUE_NO_MATCH" && page.hasMore) result = { ...result, detail: result.detail + "（只檢查第一頁）" };
+                } else {
+                  const bound = messageNode(observer.input, selected.candidates);
+                  diagnostic.searchUid = bound.candidate.to_id;
+                  onOpening(account, "message");
+                  diagnostic.openAttempted = true;
+                  const opened = await openMessage(bound, observer, q.filter, source.uid, stop, openTimeout, (id, uid) => {
+                    diagnostic.conversationId = id;
+                    diagnostic.openedUid = safeUid(uid) ? uid : null;
+                  });
+                  diagnostic.openedUid = opened.to_id;
+                  diagnostic.conversationId = opened.conversationId;
+                  result = opened.is_blocked ? { status: "chatBlocked", code: "CHAT_BLOCKED_VIA_MESSAGE_AFTER_OPEN", detail: "買家搜尋沒有完全相同的帳號；從買家訊息找到，點進對話確認：聊聊已封鎖，整位排除。" } : { status: "found", code: "FOUND_VIA_MESSAGE_AFTER_OPEN", detail: "買家搜尋沒有完全相同的帳號；從買家訊息找到（帳號與 UID 都和直播檔相同），點進對話確認沒封鎖（對話會變已讀）；沒有發送訊息。" };
+                }
+              } catch (error) {
+                if (!["RESCUE_UNFINISHED", "RESCUE_OPEN_FAILED"].includes(error.code)) throw error;
+                result = unconfirmed(error.code, error.code === "RESCUE_UNFINISHED" ? "買家搜尋沒有完全相同的帳號；買家訊息搜尋沒有確認本次完成，請人工核對後手動重查。" : `從買家訊息找到這位，但點進對話確認沒有成功（${error.message}），請人工核對。`);
+              }
+              if (q.results.length) {
+                const prefix = `買家搜尋沒有完全相同的帳號（有 ${q.results.length} 筆部分相符）；`;
+                result = { ...result, detail: prefix + result.detail.replace(/^買家搜尋沒有完全相同的帳號；/u, "") };
+              }
+            } else if (base.code === "NO_EXACT_MATCH" && result.code === "RESCUE_NO_UID" && q.results.length) {
+              result = { ...result, detail: result.detail.replace("買家搜尋沒有完全相同的帳號；", `買家搜尋沒有完全相同的帳號（有 ${q.results.length} 筆部分相符）；`) };
+            } else if (result.status === "needsBlockCheck") {
+              diagnostic.route = "user-after-open";
+              observer.close();
+              onOpening(account, "user");
+              diagnostic.openAttempted = true;
+              try {
+                const b = await checkBlocked(result.match);
+                diagnostic.openedUid = result.match.to_id;
+                diagnostic.conversationId = b.conversationId;
+                result = b.is_blocked ? { status: "chatBlocked", code: "CHAT_BLOCKED_AFTER_OPEN", detail: "搜尋結果沒有封鎖欄位；點進對話確認：聊聊已封鎖，整位排除。" } : { status: "found", code: "FOUND_AFTER_OPEN", detail: "搜尋結果沒有封鎖欄位；點進對話確認沒封鎖（對話會變已讀），沒有發送訊息。" };
+              } catch (error) {
+                if (error.code !== "BLOCK_CHECK_FAILED") throw error;
+                result = unconfirmed("BLOCK_CHECK_FAILED", `找得到帳號，但點進對話確認封鎖沒有成功（${error.message}），請人工核對。`);
+              }
+            }
+            if (source.kind === "none" && ["FOUND", "CHAT_BLOCKED", "BLOCK_FLAG_MISSING"].includes(base.code) && result.code !== "UID_MISMATCH") result = { ...result, detail: result.detail + NO_UID_NOTE };
+            return { ...result, diagnostic };
+          } finally {
+            observer.close();
+          }
+        };
+      }
+      function resultLog(account, result, dry) {
+        const label = result.status === "found" ? "找得到，留" : result.status === "chatBlocked" ? "聊聊已封鎖，排除" : result.status === "blocked" ? "黑名單排除" : "搜尋未確認";
+        const note = result.code.includes("_VIA_MESSAGE_") ? "（從買家訊息找到，點進對話確認）" : result.code === "UID_MISMATCH" ? "（UID 和直播檔不同）" : /_AFTER_OPEN$/u.test(result.code) ? "（點進對話確認）" : "";
+        return `${account}：${label}${note}${dry ? "（演練，不寫結果）" : ""}`;
+      }
+      module.exports = { classifyForPrecheck, createBlockChecker, unwrapUid, sourceIdentities, applySourceUid, rescueCandidate, observeMessages, createPrecheckEngine, resultLog };
+    }
+  });
+
+  // src/buyer-rating.cjs
+  var require_buyer_rating = __commonJS({
+    "src/buyer-rating.cjs"(exports, module) {
+      "use strict";
+      var chat2 = require_chat_runtime();
+      var blockCheck2 = require_precheck_block_check();
+      var { problem, safeUid } = require_util();
+      var PROFILE_VERSION = 1;
+      var MINIMUM_RATING = 4.8;
+      var LIMITS = Object.freeze({ attempts: 2, profileMs: 12e3, freshMs: 6e3, maxAgeMs: 864e5, retryDelayMs: 2e3, minGapMs: 1500, maxGapMs: 3e3, lockRetries: 10, pauseAfter: 3 });
+      var UNREADABLE = /* @__PURE__ */ new Set(["BLOCK_CHECK_FAILED", "PROFILE_UNREADABLE", "PROFILE_INVALID", "PROFILE_SWITCHED", "PROFILE_NOT_FOUND", "PROFILE_CHAT_BLOCKED"]);
+      var object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+      var count = (value) => Number.isSafeInteger(value) && value >= 0;
+      function shownRating(value) {
+        return Number(value.toFixed(1));
+      }
+      function ratingReason(profile) {
+        if (profile?.status !== "read") return "rating_unavailable";
+        if (profile.rating === 0) return "rating_none";
+        return shownRating(profile.rating) < MINIMUM_RATING ? "rating_below" : null;
+      }
+      function readProfile(state, uid, shopId, { openedAt, now, acceptCached }) {
+        const id = state?.conversationReducer?.currentConversationId, conversation = state?.entityReducer?.conversations?.[id];
+        if (!object(conversation) || conversation.to_id !== uid) throw problem("PROFILE_SWITCHED", "讀評價時對話被切到別位客人。");
+        const user = state.entityReducer?.users?.[uid], statistics = state.userRelatedReducer?.shopStatisticsMap?.[`${uid}-${shopId}`];
+        if (!object(user) || !object(statistics)) return null;
+        const stored = user.storedTimestamp;
+        if (!Number.isFinite(stored)) throw problem("PROFILE_INVALID", "聊聊的買家資料沒有更新時間。");
+        if (stored < openedAt && !(acceptCached && now - stored <= LIMITS.maxAgeMs)) return null;
+        if (user.id !== uid || typeof user.rating !== "number" || !Number.isFinite(user.rating) || user.rating < 0 || user.rating > 5) throw problem("PROFILE_INVALID", "聊聊的買家評價格式不正確。");
+        if (!count(statistics.successful_count) || !count(statistics.unsuccessful_count)) throw problem("PROFILE_INVALID", "聊聊的本店訂單數格式不正確。");
+        return { status: "read", uid: String(uid), rating: user.rating, shownRating: shownRating(user.rating), successfulCount: statistics.successful_count, unsuccessfulCount: statistics.unsuccessful_count };
+      }
+      async function openBuyer(runtime, person, stop) {
+        const uid = String(person.uid || ""), source = uid ? { kind: "one", uid, values: [uid], invalidRows: [] } : { kind: "none", uid: null, values: [], invalidRows: [] };
+        const result = await blockCheck2.createPrecheckEngine({ runtime, stop })(person.account, source);
+        if (result.status === "chatBlocked") throw problem("PROFILE_CHAT_BLOCKED", "聊聊已封鎖這位客人。");
+        if (result.status !== "found") throw problem("PROFILE_NOT_FOUND", result.detail || "聊聊找不到這位客人。");
+        let opened = result.diagnostic.openedUid;
+        if (!result.diagnostic.openAttempted) {
+          const match = result.conversation, checked = await blockCheck2.createBlockChecker({ stop })(match);
+          if (checked.is_blocked) throw problem("PROFILE_CHAT_BLOCKED", "聊聊已封鎖這位客人。");
+          opened = match.to_id;
+        }
+        if (!safeUid(opened) || uid && String(opened) !== uid) throw problem("PROFILE_NOT_FOUND", "打開的對話 UID 對不上這位客人。");
+        return opened;
+      }
+      async function readBuyerRating({ runtime, person, shopId, stop = () => false, open = openBuyer }) {
+        const names = [person.account, ...person.aliases || []].filter((name, index, all) => name && all.indexOf(name) === index);
+        let last = null;
+        for (let attempt = 0; attempt < LIMITS.attempts; attempt++) {
+          if (attempt) await chat2.sleep(LIMITS.retryDelayMs, stop);
+          for (const account of names) {
+            try {
+              const openedAt = Date.now(), uid = await open(runtime, { ...person, account }, stop), startedAt = Date.now(), store = chat2.findStore();
+              if (!store) throw problem("STORE", "找不到聊聊資料，已停止。");
+              const profile = await chat2.wait(() => {
+                const now = Date.now();
+                return readProfile(store.getState(), uid, shopId, { openedAt, now, acceptCached: now - startedAt >= LIMITS.freshMs });
+              }, LIMITS.profileMs, stop, "PROFILE_UNREADABLE", "打開對話後讀不到評價或本店訂單數。");
+              return { ...profile, checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
+            } catch (error) {
+              if (!UNREADABLE.has(error?.code)) throw error;
+              last = error;
+            }
+          }
+        }
+        return failedProfile(last?.code);
+      }
+      function failedProfile(code) {
+        return { status: "failed", failureReason: String(code || "PROFILE_UNREADABLE"), checkedAt: (/* @__PURE__ */ new Date()).toISOString() };
+      }
+      function needsProfile(buyer) {
+        return buyer.rawType !== "old" && !buyer.profile;
+      }
+      function recordProfile(cache, buyer, profile) {
+        const retried = new Set(cache.profileRetried || []), prior = Array.isArray(cache.recentProfileFailures) ? cache.recentProfileFailures : [];
+        buyer.profile = profile;
+        if (profile.status === "read") cache.recentProfileFailures = [];
+        else if (!retried.has(buyer.account)) cache.recentProfileFailures = [...prior.filter((name) => name !== buyer.account), buyer.account];
+        if ((cache.recentProfileFailures || []).length < LIMITS.pauseAfter) return;
+        const again = cache.recentProfileFailures;
+        for (const row of cache.buyers) if (again.includes(row.account)) delete row.profile;
+        cache.profileRetried = [.../* @__PURE__ */ new Set([...retried, ...again])];
+        cache.recentProfileFailures = [];
+        throw problem("PROFILE_BATCH", `連續 ${LIMITS.pauseAfter} 位讀不到評價，已暫停；請看聊聊頁面是否正常（必要時按 F5 重新整理、重新選檔接續），再按「查詢／繼續查」。`);
+      }
+      async function withChatLock(action, stop) {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await chat2.withLock(action);
+          } catch (error) {
+            if (error?.code !== "LOCK" || attempt >= LIMITS.lockRetries) throw error;
+            await chat2.sleep(500, stop);
+          }
+        }
+      }
+      async function readMissingRatings({ cache, stop, save, current, onProgress, read = readBuyerRating, random = Math.random }) {
+        const missing = cache.buyers.filter(needsProfile);
+        if (!missing.length) return;
+        await withChatLock(async () => {
+          const runtime = chat2.createChatRuntime({ stop, allowConversation: false });
+          await runtime.ready(false);
+          for (let index = 0; index < missing.length; index++) {
+            const buyer = missing[index];
+            chat2.safe(stop);
+            await current();
+            onProgress(index + 1, missing.length, buyer.account);
+            const profile = await read({ runtime, person: buyer, shopId: cache.shopId, stop });
+            chat2.safe(stop);
+            await current();
+            try {
+              recordProfile(cache, buyer, profile);
+            } finally {
+              await save();
+            }
+            if (index < missing.length - 1) await chat2.sleep(LIMITS.minGapMs + Math.floor(random() * (LIMITS.maxGapMs - LIMITS.minGapMs + 1)), stop);
+          }
+          try {
+            await runtime.cleanup();
+          } catch (error) {
+            if (error.code === "STOP") throw error;
+          }
+        }, stop);
+      }
+      function summarize(buyers) {
+        const rest = buyers.filter((b) => b.rawType !== "old"), history = rest.filter((b) => b.profile?.status === "read" && b.profile.successfulCount > 0), others = rest.filter((b) => !history.includes(b)), low = others.map((b) => ({ account: b.account, rawType: b.rawType, rating: b.profile?.shownRating, reason: ratingReason(b.profile) })).filter((b) => b.reason && b.rawType !== "unclaimed");
+        return { history: history.map((b) => ({ account: b.account, successfulCount: b.profile.successfulCount })), low, unavailable: rest.filter((b) => b.profile?.status !== "read").map((b) => b.account) };
+      }
+      module.exports = { PROFILE_VERSION, MINIMUM_RATING, LIMITS, UNREADABLE, shownRating, ratingReason, readProfile, openBuyer, readBuyerRating, failedProfile, needsProfile, recordProfile, readMissingRatings, summarize };
+    }
+  });
+
   // src/buyer-phase.cjs
   var require_buyer_phase = __commonJS({
     "src/buyer-phase.cjs"(exports, module) {
@@ -2063,6 +2576,7 @@ ${config.codes.length} 個商品（${config.codes[0]}～${config.codes.at(-1)}�
       var { identities, digest, fail } = require_buyer_types();
       var { createApi, queryBuyer, PACING, waitStopped } = require_buyer_orders();
       var { createCooldownStore, recordBuyerOutcome } = require_buyer_query_guard();
+      var ratings = require_buyer_rating();
       var POLICY = 1;
       var QUERY_VERSION = 4;
       var LOCK = "shopee-buyer-orders-v1";
@@ -2086,16 +2600,16 @@ ${config.codes.length} 個商品（${config.codes[0]}～${config.codes.at(-1)}�
         if (summary.unchecked) fail("PHASE1", "第一段仍有待查買家");
         const accepted = new Set(state.queue.items.filter((p) => ["found", "manualSent", "sent"].includes(core2.itemState(state.queue, saved.records, p))).map((p) => p.account));
         const source = identities(state.entry.text, accepted), records = state.queue.items.map((p) => [p.account, core2.itemState(state.queue, saved.records, p), saved.records[core2.recordKey(state.queue.batchId, p.account)] || null]);
-        return { ...source, shopId: pageShopId(), sourceHash: state.entry.hash, batchId: state.queue.batchId, sourceTool: "precheck", sourceVersion: "0.4.8", snapshotFingerprint: await digest(JSON.stringify([state.entry.hash, state.queue.batchId, records, source])) };
+        return { ...source, shopId: pageShopId(), sourceHash: state.entry.hash, batchId: state.queue.batchId, sourceTool: "precheck", sourceVersion: "0.5.0", snapshotFingerprint: await digest(JSON.stringify([state.entry.hash, state.queue.batchId, records, source])) };
       }
       async function replaySnapshot(state, core2) {
         if (state.running || state.stop || !state.result?.canExport) fail("PHASE1", "回放尚無正式可匯出結果");
         const csv = core2.ordersCsv(state.result), source = identities(csv);
-        return { ...source, shopId: pageShopId(), sourceHash: await digest(csv), batchId: state.config.sessionId, sourceTool: "replay", sourceVersion: "0.2.11", snapshotFingerprint: await digest(JSON.stringify([source, csv])) };
+        return { ...source, shopId: pageShopId(), sourceHash: await digest(csv), batchId: state.config.sessionId, sourceTool: "replay", sourceVersion: "0.3.0", snapshotFingerprint: await digest(JSON.stringify([source, csv])) };
       }
       function mountPhase({ ui: ui2, getSnapshot, gm, automatic }) {
         const box = document.createElement("section");
-        box.innerHTML = "<hr><strong>第二段：買家訂單分類</strong><p data-buyer-status>第一段完成後查詢；不操作聊聊。</p><button data-buyer-start>查詢／繼續查</button> <button data-buyer-requery>重新查第二段</button> <button data-buyer-stop>停止第二段</button> <button data-buyer-fallback>確實無法查詢，採用失敗處理</button> <button data-buyer-export>匯出買家類型名單</button>";
+        box.innerHTML = "<hr><strong>第二段：買家訂單分類</strong><p data-buyer-status>第一段完成後，先在背景查訂單；查完再打開「不是老客人」的對話，看買家評價和在本店買過幾筆（對話會變已讀，不發訊息）。看評價時請不要操作這個聊聊頁。</p><button data-buyer-start>查詢／繼續查</button> <button data-buyer-requery>重新查第二段</button> <button data-buyer-rerate>重讀「評價讀不到」的人</button> <button data-buyer-stop>停止第二段</button> <button data-buyer-fallback>確實無法查詢，採用失敗處理</button> <button data-buyer-export>匯出買家類型名單</button>";
         ui2.$("[data-log]").before(box);
         const $ = (s) => box.querySelector(s), status = $("[data-buyer-status]");
         let running = false, stopped = false, result = null, binding = null, cache = null, cooldownStore = null;
@@ -2143,6 +2657,16 @@ ${config.codes.length} 個商品（${config.codes[0]}～${config.codes.at(-1)}�
           if (!Array.isArray(d.index_list) || !d.index_list.length) fail("SHOP_UNKNOWN", "無法確認賣場身分，未產生名單");
           for (const i of d.index_list) api.checkShop(i.shop_id);
         }
+        function ratingText(buyers) {
+          const s = ratings.summarize(buyers), list = (rows) => rows.join("、") || "無";
+          const below = s.low.filter((b) => b.reason === "rating_below"), none = s.low.filter((b) => b.reason === "rating_none");
+          return `
+聊聊顯示在本店買過、改算老客人 ${s.history.length}：${list(s.history.map((b) => `${b.account}（${b.successfulCount} 筆）`))}
+評價未達 4.8：${list(below.map((b) => `${b.account}（${b.rating.toFixed(1)}）`))}
+沒有評價：${list(none.map((b) => b.account))}
+評價讀不到：${list(s.unavailable)}${s.unavailable.length ? "（要再讀一次，請按下面的「重讀…」按鈕，再重新匯出）" : ""}
+評價規則從控貨助手「有看評價的新期別」才開始算；之前開的期別照原本規則。`;
+        }
         async function work(fallback = false) {
           if (running) return;
           running = true;
@@ -2160,7 +2684,7 @@ ${config.codes.length} 個商品（${config.codes[0]}～${config.codes.at(-1)}�
                 const snap = await current();
                 binding = snap;
                 const previous = await gm.get("buyer-types:cache:v1", null);
-                cache = previous?.snapshotFingerprint === snap.snapshotFingerprint && previous.policyVersion === POLICY && previous.queryVersion === QUERY_VERSION ? previous : { ...snap, policyVersion: POLICY, queryVersion: QUERY_VERSION, shopId: snap.shopId || null, buyers: [], jobId: crypto.randomUUID(), startedAt: (/* @__PURE__ */ new Date()).toISOString() };
+                cache = previous?.snapshotFingerprint === snap.snapshotFingerprint && previous.policyVersion === POLICY && previous.queryVersion === QUERY_VERSION && previous.profileVersion === ratings.PROFILE_VERSION ? previous : { ...snap, policyVersion: POLICY, queryVersion: QUERY_VERSION, profileVersion: ratings.PROFILE_VERSION, shopId: snap.shopId || null, buyers: [], jobId: crypto.randomUUID(), startedAt: (/* @__PURE__ */ new Date()).toISOString() };
                 if (snap.shopId && cache.shopId && snap.shopId !== cache.shopId) fail("SHOP_CHANGED", "賣場身分改變，請重新做第一段");
                 const cooldown = await cooldownStore.read(), notBefore = Math.max(cache.retryNotBefore || 0, cooldown?.untilMs || 0);
                 if (cooldown?.untilMs > Date.now() && cooldown.failureReason) cache.pauseFailureReason = cooldown.failureReason;
@@ -2190,15 +2714,22 @@ ${config.codes.length} 個商品（${config.codes[0]}～${config.codes.at(-1)}�
                   recordBuyerOutcome(cache, buyer, found);
                   await save();
                 }
+                if (fallback) {
+                  for (const buyer of cache.buyers.filter(ratings.needsProfile)) buyer.profile = ratings.failedProfile(cache.pauseFailureReason || "NOT_READ");
+                  await save();
+                } else await ratings.readMissingRatings({ cache, stop: () => stopped, save, current, onProgress: (done, total, account) => {
+                  ui2.setBadge?.({ phase: "phase2", running: true, done, total });
+                  show("看評價 " + done + "／" + total + "：" + account + "（會打開對話、變已讀；請不要操作這個聊聊頁）");
+                } });
                 if (stopped) fail("STOP", "第二段已停止");
                 await current();
-                result = { schemaVersion: 1, policyVersion: POLICY, queryVersion: QUERY_VERSION, queryPacing: PACING, queryTiming: api.getTimings(), shopId: cache.shopId, sourceSession: snap.sourceSession, sourceTool: snap.sourceTool, sourceVersion: snap.sourceVersion, sourceHash: snap.sourceHash, batchId: snap.batchId, snapshotFingerprint: snap.snapshotFingerprint, jobId: cache.jobId, startedAt: cache.startedAt, completedAt: (/* @__PURE__ */ new Date()).toISOString(), buyers: cache.buyers };
+                result = { schemaVersion: 1, policyVersion: POLICY, queryVersion: QUERY_VERSION, profileVersion: ratings.PROFILE_VERSION, queryPacing: PACING, queryTiming: api.getTimings(), shopId: cache.shopId, sourceSession: snap.sourceSession, sourceTool: snap.sourceTool, sourceVersion: snap.sourceVersion, sourceHash: snap.sourceHash, batchId: snap.batchId, snapshotFingerprint: snap.snapshotFingerprint, jobId: cache.jobId, startedAt: cache.startedAt, completedAt: (/* @__PURE__ */ new Date()).toISOString(), buyers: cache.buyers.map((b) => ({ ...b, profile: b.rawType === "old" ? null : b.profile })) };
                 ui2.setBadge?.({ phase: "phase2", outcome: "complete" });
                 const n = (t) => result.buyers.filter((b) => b.rawType === t).length;
                 show(`老客人 ${n("old")}、新客人 ${n("new")}（其中查詢失敗 ${result.buyers.filter((b) => b.queryFailed).length}）、上一筆還沒取貨 ${n("pending")}、曾逾期未取件 ${n("unclaimed")}
 已略過 UID 與帳號皆空的卡片 ${result.buyers.reduce((n2, b) => n2 + (b.unattributedCards || 0), 0)} 張（依每位查詢觀察次數加總）
 此為查詢分類；可配件數以控貨助手本期判定為準。
-曾逾期未取件：${result.buyers.filter((b) => b.rawType === "unclaimed").map((b) => b.account).join("、") || "無"}`);
+曾逾期未取件：${result.buyers.filter((b) => b.rawType === "unclaimed").map((b) => b.account).join("、") || "無"}${ratingText(result.buyers)}`);
               } catch (error) {
                 await persistPause(error);
                 throw error;
@@ -2232,8 +2763,24 @@ ${config.codes.length} 個商品（${config.codes[0]}～${config.codes.at(-1)}�
             show(e.message, true);
           }
         });
+        $("[data-buyer-rerate]").addEventListener("click", async () => {
+          if (running) return;
+          try {
+            const snap = await current(), saved = await gm.get("buyer-types:cache:v1", null);
+            if (saved?.snapshotFingerprint !== snap.snapshotFingerprint || saved.profileVersion !== ratings.PROFILE_VERSION || !Array.isArray(saved.buyers)) fail("NOT_READY", "這一批還沒有第二段結果，請先按「查詢／繼續查」。");
+            const failed = saved.buyers.filter((b) => b.profile?.status === "failed");
+            if (!failed.length) fail("NOT_READY", "這一批沒有讀不到評價的買家。");
+            for (const b of failed) delete b.profile;
+            saved.profileRetried = [];
+            saved.recentProfileFailures = [];
+            await gm.set("buyer-types:cache:v1", saved);
+            await work();
+          } catch (e) {
+            show(e.message, true);
+          }
+        });
         $("[data-buyer-fallback]").addEventListener("click", () => {
-          if (confirm("確定已嘗試恢復仍無法完成？未查完者將保留查詢失敗標記，由控貨助手依本期規則與歷史限制計算可配件數；已完成結果保留，既有限制不會放寬。")) work(true);
+          if (confirm("確定已嘗試恢復仍無法完成？還沒讀到評價的新帳號會當成「評價讀不到」，有看評價的期別這一場是 0 件。未查完者將保留查詢失敗標記，由控貨助手依本期規則與歷史限制計算可配件數；已完成結果保留，既有限制不會放寬。")) work(true);
         });
         $("[data-buyer-export]").addEventListener("click", async () => {
           try {
