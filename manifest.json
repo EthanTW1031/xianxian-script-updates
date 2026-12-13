@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "publishedAt": "2026-12-12T08:11:54.568Z",
+  "publishedAt": "2026-12-13T05:04:30.379Z",
   "scripts": [
     {
       "id": "fb-inbox-finder",
@@ -16,11 +16,11 @@
       "id": "jambo-fulfillment-order",
       "name": "Jambo 灌單",
       "namespace": "https://jambolive.tv/",
-      "version": "0.1.10",
+      "version": "0.1.11",
       "file": "scripts/jambo-fulfillment-order.user.js",
-      "sha256": "0c1871f7c5e27574cd3f926b0b496fb4353ed15bdc42d85fa18d7595035df8b7",
-      "bytes": 103036,
-      "updatedAt": "2026-10-24T12:18:06.978Z"
+      "sha256": "5604bafbbf616d2db9449dbbdecb182091acac75bfa60d5f87e3b48dc08f48b1",
+      "bytes": 105379,
+      "updatedAt": "2026-12-13T05:04:30.379Z"
     },
     {
       "id": "jambo-new-buyer",

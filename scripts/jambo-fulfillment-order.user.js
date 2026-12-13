@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jambo 灌單
 // @namespace    https://jambolive.tv/
-// @version      0.1.10
+// @version      0.1.11
 // @description  在 JAMBO 新增訂單頁，照控貨助手的灌單表逐列幫貝貝💕建單；每列都用訂單查詢核對，結果不明就停、不重送
 // @match        https://jambolive.tv/console/order/new/*
 // @run-at       document-start
@@ -18,14 +18,17 @@
    0.1.5 另照 claude_gpt\GPT複驗_Jambo灌單0.1.4_v0.1.md 修兩項：
    ① 換頁監看在腳本第一刻就裝上（document-start），並且要能證明比頁面其他程式早開始才自動接續；
    ② 貝貝💕在同商品＋同款式已經有「不是腳本建的單」→ 那一列待人工確認・未嘗試，逐列選（Ethan 2026-10-23 選甲）。
-   0.1.6 照 claude_gpt\GPT複驗_Jambo灌單0.1.5_v0.1.md：送後「看到的新單」不再算腳本認得的單（只有核對完成的、員工明確確認的）。 */
+   0.1.6 照 claude_gpt\GPT複驗_Jambo灌單0.1.5_v0.1.md：送後「看到的新單」不再算腳本認得的單（只有核對完成的、員工明確確認的）。
+   0.1.11（Ethan 2026-12-13）：「現在量剛好等於灌完還剩」不再一律當成可能已灌過。先看貝貝💕在這個商品＋款式有沒有單（沒有棄單標記的，
+   腳本建的也算）：有 → 照舊待人工確認・未嘗試；一張都沒有 → 數量是客人買走的，照灌（數量不夠照舊不足跳過），結果註明「灌前已被買走」。
+   起因：1212 漾漾家 Y125紅、預36白 在匯出庫存表後剛好被客人各買走 1 件，等於灌完還剩，腳本誤判沒灌。 */
 
 (function () {
   'use strict';
 
   // ───────────────────────── 核心（純函式，Node 測試直接載入） ─────────────────────────
   const CORE = (function () {
-    const VERSION = '0.1.10';
+    const VERSION = '0.1.11';
     const SPEC_VERSION = 'jfo-spec-v0.3';
     const BEI = Object.freeze({ name: '貝貝💕', fromId: 'U11ed8dd57346a7b0265042bf9eaf2951' });
     const HEADERS = Object.freeze(['處理順序', '商品編號', '精確款式', '庫存來源總庫存', '蝦皮需灌入量', '灌完還剩', '操作進度']);
@@ -204,11 +207,26 @@
       return { ok: true, q };
     }
 
+    // 貝貝💕在這個款式的單（沒有棄單標記的都算，腳本建的、人工建的、任何狀態都算）
+    function beiStyleOrders(orders, style) {
+      return Object.keys(orders || {}).sort().map((id) => orders[id])
+        .filter((o) => o && !o.trash_kind && (o.has_style || '') === (style || ''));
+    }
+
     // 預檢與送前的分類（Q2 丙；＝F 不灌）
-    function classifyQuantity(row, q) {
-      if (q === row.F) return 'manual_untried';
+    // 0.1.11：q＝F 時看 orders（這個商品的貝貝💕訂單，checkOrderPages 的 orders）：
+    //   沒給 orders，或貝貝💕在這個款式有任何單 → 可能已經灌過，待人工確認・未嘗試（和 0.1.10 一樣）；
+    //   貝貝💕在這個款式一張單都沒有 → 數量少掉的是客人買走的，不是灌過，往下照一般規則判（夠就灌、不夠就不足跳過）。
+    function classifyQuantity(row, q, orders) {
+      if (q === row.F && (!orders || beiStyleOrders(orders, row.style).length)) return 'manual_untried';
       if (q < row.E) return 'insufficient';
       return 'ok';
+    }
+
+    // 0.1.11：可以灌、但灌前數量已經等於灌完還剩（客人買走）→ 結果要註明
+    function soldBeforeNote(row, q) {
+      if (q !== row.F) return '';
+      return `灌前已被買走 ${row.D - q} 件（現在 ${q}＝灌完還剩，貝貝💕沒有這款的單），照灌，灌完會剩 ${q - row.E}`;
     }
 
     // 新單要是有效的「未成立單」：10-18 只讀查詢時貝貝的單依狀態分組全是 notestablished、trash_kind 全空白（分組統計只在當時的查詢輸出，沒寫進證據檔；證據檔留的是 G29 那 8 張）。
@@ -373,7 +391,7 @@
     return {
       VERSION, SPEC_VERSION, BEI, HEADERS, STATE_LABEL, INSUFFICIENT_MESSAGE, AUTOCOMPLETE_LIMIT, ORDER_PAGE_SIZE,
       decodeUtf8Strict, parseCsv, parseTable, validPrefix, prefixFromFileName, productNameMatches,
-      resolveProduct, styleQuantity, classifyQuantity, orderMatches, checkOrderPages, diffOrders,
+      resolveProduct, styleQuantity, classifyQuantity, beiStyleOrders, soldBeforeNote, orderMatches, checkOrderPages, diffOrders,
       orderIdsFromText, unmanagedOrders, describeOrders,
       judgeAfterSubmit, resultCsv, summarize, csvCell,
     };
@@ -1035,8 +1053,9 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
           lines.push(`第 ${item.o} 列 ${item.code} ${item.style || '（無）'}：現在 ${r.q}，D ${item.D}，E ${item.E} → 待人工確認・未嘗試（貝貝💕已有不是腳本建的同款單：${CORE.describeOrders(unknown)}；開始後不會灌，做完再逐列選）`);
           continue;
         }
-        const cls = CORE.classifyQuantity(item, r.q);
-        const label = { ok: '可灌', manual_untried: '待人工確認・未嘗試（現在量剛好等於灌完還剩，可能已經灌過）', insufficient: '不足跳過（預覽）' }[cls];
+        const cls = CORE.classifyQuantity(item, r.q, ev.orders);
+        const sold = cls === 'ok' ? CORE.soldBeforeNote(item, r.q) : '';
+        const label = { ok: sold ? `可灌（${sold}）` : '可灌', manual_untried: '待人工確認・未嘗試（現在量剛好等於灌完還剩，貝貝💕也已經有這款的單，可能已經灌過）', insufficient: '不足跳過（預覽）' }[cls];
         lines.push(`第 ${item.o} 列 ${item.code} ${item.style || '（無）'}：現在 ${r.q}，D ${item.D}，E ${item.E} → ${label}`);
       }
       if (!formBlank()) {
@@ -1202,7 +1221,8 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     state = loadState();
     const fresh = state.rounds.find((r) => r.roundId === roundId).rows[index];
     fresh.state = verdict.state;
-    fresh.reason = verdict.reason;
+    // 0.1.11：灌前已被客人買走的列，結果也寫出來（不管核對結果如何都保留，方便人看）
+    fresh.reason = [fresh.soldNote || '', verdict.reason].filter(Boolean).join('；');
     fresh.qpost = Number.isSafeInteger(input.qpost) ? input.qpost : null;
     fresh.newIds = input.newOrders.map((x) => String(x.id));
     if (verdict.state === 'completed') {
@@ -1338,10 +1358,13 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     const sq = CORE.styleQuantity(product.item, row.style);
     if (!sq.ok) { acClear($name); stopRound(`第 ${row.o} 列：${sq.reason}`); return 'stop'; }
     const qpre = sq.q;
-    const cls = CORE.classifyQuantity(row, qpre);
+    // 0.1.11：q＝F 時用送前集合 B（before.orders）看貝貝💕在這個款式有沒有單
+    const cls = CORE.classifyQuantity(row, qpre, before.orders);
+    const soldNote = cls === 'ok' ? CORE.soldBeforeNote(row, qpre) : '';
+    if (soldNote) log(`第 ${row.o} 列：${soldNote}`);
     if (cls !== 'ok') {
       acClear($name);
-      const reason = cls === 'manual_untried' ? '現在量剛好等於灌完還剩，可能已經灌過，沒有灌' : `現在 ${qpre} 件，不夠 ${row.E} 件，沒有灌`;
+      const reason = cls === 'manual_untried' ? '現在量剛好等於灌完還剩，貝貝💕也已經有這款的單，可能已經灌過，沒有灌' : `現在 ${qpre} 件，不夠 ${row.E} 件，沒有灌`;
       updateRow(roundId, index, { state: cls, qpre, reason, at: nowText() });
       log(`第 ${row.o} 列：${CORE.STATE_LABEL[cls]}`);
       await waitFor(() => formBlank(), 3000, '表單清空');
@@ -1375,7 +1398,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
       round = state.rounds.find((r) => r.roundId === roundId);
       if (!isOwner(state)) { stopRound('擁有者不是這個分頁（沒有送出）'); return 'stop'; }
       Object.assign(round.rows[index], {
-        state: 'submitted', qpre, t: qpre - row.E, baseline: before.orders, at: nowText(), reason: '',
+        state: 'submitted', qpre, t: qpre - row.E, baseline: before.orders, at: nowText(), reason: '', soldNote,
         query: { commodityId: row.commodityId, kind: 'all', byFromId: true }, submitNonce: nonce,
       });
       state.expect = { nonce, tabId: ctx.tabId, kind: 'submit', at: nowText(), atMs: Date.now() };
