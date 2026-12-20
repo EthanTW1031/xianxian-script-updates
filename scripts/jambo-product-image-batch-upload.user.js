@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jambo 商品圖片批次上傳
 // @namespace    https://jambolive.tv/
-// @version      1.0.6
+// @version      1.0.7
 // @description  依商品名稱中的代碼配對本機圖片，逐件安全上傳並儲存商品圖片
 // @match        https://jambolive.tv/console/commodity/*
 // @grant        unsafeWindow
@@ -53,6 +53,10 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
   const PANEL_POSITION_STORAGE_KEY = 'jambo-image-upload-panel-position-v1';
   const CODE_PATTERN = /(?:^|[^A-Z0-9])([A-Z]\d{2,3})(?=$|[^A-Z0-9])/i;
   const EXACT_FILE_CODE_PATTERN = /^([A-Z]\d{2,3})([\u3400-\u9fff]+)?$/i;
+  // 1.0.7（Ethan 2026-12-20）：現貨改用「日期-代碼」命名，例如「【現貨】🌈1104-P37 品名」配 1104-P37.jpg。
+  // 日期和代碼整組都要一樣才配；只有【現貨】商品用這個規則，直播商品照舊只看字母代碼。
+  const SPOT_PREFIX_PATTERN = /^【現貨】[^0-9A-Z\u3400-\u9fff]*/iu;
+  const DATED_CODE_PATTERN = /^(\d{4})[\s\-－–—_]*(預|[A-Z])\s*(\d{2,3})(?!\d)/iu;
   const SUPPORTED_IMAGE_PATTERN = /\.(?:jpe?g|png)$/i;
   const DEFAULT_IMAGE_PATTERN = /(?:default_photo|ic-upload-photo)\.(?:jpg|jpeg|png|svg)/i;
   const PREVIEW_IMAGE_SELECTOR =
@@ -219,13 +223,34 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     return clampPosition;
   }
 
+  function extractDatedCode(value) {
+    const match = value.match(DATED_CODE_PATTERN);
+    return match ? `${match[1]}-${match[2].toUpperCase()}${match[3]}` : '';
+  }
+
+  function isDatedCode(code) {
+    return /^\d{4}-/.test(code);
+  }
+
   function extractProductCode(value) {
-    const match = cleanText(value).match(CODE_PATTERN);
+    const name = cleanText(value);
+    if (SPOT_PREFIX_PATTERN.test(name)) {
+      const body = name.replace(SPOT_PREFIX_PATTERN, '');
+      const datedCode = extractDatedCode(body);
+      if (datedCode) return datedCode;
+      // 日期開頭但看不出代碼時不猜，免得配到別天同代碼的圖片。
+      if (/^\d{4}/.test(body)) return '';
+    }
+    const match = name.match(CODE_PATTERN);
     return match ? match[1].toUpperCase() : '';
   }
 
   function parseFileCode(fileName) {
     const baseName = String(fileName ?? '').replace(/\.[^.]+$/, '').trim();
+    // 日期檔名後面可以接品名（1008-F01 萊卡棉上衣.jpeg），品名不拿來比對。
+    const datedCode = extractDatedCode(baseName.replace(SPOT_PREFIX_PATTERN, ''));
+    if (datedCode) return { key: datedCode, baseCode: datedCode, variant: '' };
+
     const match = baseName.match(EXACT_FILE_CODE_PATTERN);
     if (!match) return null;
 
@@ -720,6 +745,11 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
       return { imageFile: null, imageKey: '', reason: 'missing' };
     }
 
+    // 同一組日期代碼就是同一款；有幾件商品用到，交給 scanLoadedProducts 判斷。
+    if (isDatedCode(product.code)) {
+      return { imageFile: candidates[0].file, imageKey: candidates[0].key, reason: '' };
+    }
+
     const variantCandidates = candidates.filter(({ variant }) => variant);
     const upperName = product.name.toUpperCase();
     const titleMatches = variantCandidates.filter(({ key }) =>
@@ -771,8 +801,17 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
       match: findImageMatch(product, productCounts.get(product.code) ?? 1),
     }));
     const imageUsageCounts = new Map();
-    for (const { match } of matches) {
+    const datedNames = new Map();
+    for (const { product, match } of matches) {
       if (!match.imageKey) continue;
+      if (isDatedCode(match.imageKey)) {
+        // 同日期代碼又同品名＝同一款再次上架，可以共用圖片；品名不同才算衝突。
+        const names = datedNames.get(match.imageKey) ?? new Set();
+        names.add(product.name);
+        datedNames.set(match.imageKey, names);
+        imageUsageCounts.set(match.imageKey, names.size);
+        continue;
+      }
       imageUsageCounts.set(
         match.imageKey,
         (imageUsageCounts.get(match.imageKey) ?? 0) + 1
@@ -1292,7 +1331,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
 
     if (!state.imageFiles.length) {
       setStatus(
-        '資料夾內沒有名稱為 A248、S01、S02灰這類格式的 JPG／PNG 圖片',
+        '資料夾內沒有名稱為 1104-P37、A248、S02灰這類格式的 JPG／PNG 圖片',
         true
       );
     } else {
@@ -1528,7 +1567,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
         <button type="button" class="jpi-button jpi-start" data-busy-lock disabled>3. 開始批次上傳</button>
         <button type="button" class="jpi-button jpi-stop" disabled>停止</button>
         <div class="jpi-progress"><div class="jpi-progress-value"></div></div>
-        <div class="jpi-status">請先選擇含有 A248.jpg、S01.jpg 這類檔名的資料夾</div>
+        <div class="jpi-status">請先選擇含有 1104-P37.jpg、A248.jpg 這類檔名的資料夾</div>
         <div class="jpi-hint">基於瀏覽器安全限制，每次重新整理後需重新選擇資料夾。</div>
       </div>
     `;
@@ -1560,7 +1599,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     });
 
     document.body.append(panel);
-    dock=createEthanToolDock({id:"jambo-image",label:"圖片",name:"Jambo 商品圖片批次上傳",version:"1.0.6",order:10,colour:"#0f766e",panel,collapse:panel.querySelector(".jpi-collapse"),lockRunning:true,lockText:"上傳中"});
+    dock=createEthanToolDock({id:"jambo-image",label:"圖片",name:"Jambo 商品圖片批次上傳",version:"1.0.7",order:10,colour:"#0f766e",panel,collapse:panel.querySelector(".jpi-collapse"),lockRunning:true,lockText:"上傳中"});
     clampPanelPosition = makePanelDraggable(
       panel,
       dragHandle,
