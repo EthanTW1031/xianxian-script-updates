@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "publishedAt": "2026-12-26T07:03:44.055Z",
+  "publishedAt": "2026-12-26T07:23:45.588Z",
   "scripts": [
     {
       "id": "fb-inbox-finder",
@@ -86,11 +86,11 @@
       "id": "shopee-live-order-capture",
       "name": "Shopee Live Order Capture",
       "namespace": "https://github.com/EthanTW1031/Shopee",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "file": "scripts/shopee-live-order-capture.user.js",
-      "sha256": "741d23bf60f29dc1ffb64e1e25dcbce9187dfd355fce5c039129f4574b52339e",
-      "bytes": 294638,
-      "updatedAt": "2026-11-01T08:12:34.806Z"
+      "sha256": "f475c729d4d44f7c82214de175342e75c9775e2f851764bd9c524466abecb462",
+      "bytes": 295294,
+      "updatedAt": "2026-12-26T07:23:45.588Z"
     },
     {
       "id": "shopee-replay-add-order",

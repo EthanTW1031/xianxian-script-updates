@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Shopee Live Order Capture
 // @namespace    https://github.com/EthanTW1031/Shopee
-// @version      0.6.0
+// @version      0.6.1
 // @description  擷取蝦皮官方 PC 主播後台的直播留言並在本機整理喊單資料
 // @author       EthanTW1031
 // @match        https://live.shopee.tw/pc/live*
@@ -429,6 +429,14 @@
   }
   function canonicalizeSpecKeyword(value) {
     return normalizeMessage(value).replace(/\s+/gu, "");
+  }
+  // 0.6.1 (2026-12-26): customers sometimes type the JAMBO preorder code 預NN instead of XNN.
+  // When the order text starts with 預NN, read every 預NN in it as XNN, so the message gets the
+  // same result as one typed with XNN. A space after 預 (預 40) is accepted on purpose, same as
+  // replay 0.3.1. The stored raw and normalized messages keep what the customer typed.
+  // Messages that do not start with 預NN are read exactly as in 0.6.0.
+  function readPreorderCodes(orderText) {
+    return /^\u9810\s*[0-9]{2,3}(?![0-9])/u.test(orderText) ? orderText.replace(/\u9810\s*([0-9]{2,3})(?![0-9])/gu, "X$1") : orderText;
   }
   function parsePastOrderPrefix(normalizedMessage) {
     if (!normalizedMessage.startsWith(PAST_ORDER_MARKER)) {
@@ -947,7 +955,7 @@
     }
     const parserOptions = { captureOrigin, stable, hasReliableCommentId };
     const pastOrder = parsePastOrderPrefix(normalizedMessage);
-    const intentMessage = pastOrder.marked ? pastOrder.payload : normalizedMessage;
+    const intentMessage = readPreorderCodes(pastOrder.marked ? pastOrder.payload : normalizedMessage);
     const leadingCode = intentMessage.match(LEADING_PRODUCT_CODE_PATTERN)?.[1];
     const hasPlus = intentMessage.includes("+");
     const matchesActivePrefix = Boolean(
