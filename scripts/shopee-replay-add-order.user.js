@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Shopee 回放加單
 // @namespace    local.shopee.replay-add-order
-// @version      0.3.0
+// @version      0.3.1
 // @description  只讀聊聊回放加單，使用直播解析器，選 JAMBO 匯出檔讀商品清單，輸出獨立回放 CSV 與核對清單
 // @match        https://seller.shopee.tw/new-webchat/conversations*
 // @grant        GM_getValue
@@ -24,6 +24,7 @@
 // 0.2.8 (2026-10-24): control app 0.1.17 maps XNN back to the JAMBO code 預NN automatically; the 預NN note now says so instead of asking staff to fix the file first.
 // 0.2.9 isolated candidate (2026-10-25): wait up to 10 seconds for the current conversation message UI; re-check conversation and loaded message IDs on every retry; stop on identity changes, content changes, security checks or timeout.
 // 0.3.0 (2026-12-10): same stage-2 rating step as precheck 0.5.0 (profileVersion 1); replay message reading is unchanged.
+// 0.3.1 (2026-12-26): a line starting with the JAMBO preorder code 預NN is read as XNN when this session's catalog has XNN (same as customers typing XNN); the raw and normalized message columns keep what the customer typed. Lines without a leading 預NN are read exactly as before. Ethan asked Claude to change it directly.
 /* ===== BEGIN ExcelJS 4.4.0 (MIT License, https://github.com/exceljs/exceljs) — verbatim dist/exceljs.min.js, sha256 7e49da68588e250dbb8bba190d2caa8ab3787cc0284bda1d8b2f805c4df742c9 ===== */
 const __REPLAY_EXCELJS__=(function(){var module={exports:{}},exports=module.exports,define;
 /*! ExcelJS 19-10-2023 */
@@ -371,7 +372,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
                   add(raw, index, ended ? "在結束之後" : "不是訂單", ended ? "結束之後、下一個正確標題之前，未收。" : "尚未有本期有效標題，未收。");
                   continue;
                 }
-                const normalized = parser.normalizeMessage(raw), code = parser.LEADING_PRODUCT_CODE_PATTERN.exec(normalized)?.[1], a = add(raw, index, "不是訂單", "");
+                const normalized = parser.normalizeMessage(raw), orderText = normalized.replace(/^預\s*([0-9]{2,3})(?![0-9])/u, (all, n) => config.products.has(`X${n}`) ? `X${n}` : all), code = parser.LEADING_PRODUCT_CODE_PATTERN.exec(orderText)?.[1], a = add(raw, index, "不是訂單", "");
                 if (!code) {
                   a.result = normalized.includes("+") ? "看不懂" : "不是訂單";
                   a.detail = "沒有有效的開頭商品碼，未放訂單檔。";
@@ -383,7 +384,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
                   a.detail = "只列核對清單，不進本場訂單檔。";
                   continue;
                 }
-                const parsed = parser.classifyMessage(raw, { activeCode: code, specProfile: product.specProfile });
+                const parsed = parser.classifyMessage(orderText === normalized ? raw : orderText, { activeCode: code, specProfile: product.specProfile });
                 if (!parsed.items.length) {
                   a.detail = "抓單判讀為非訂單，未收。";
                   continue;
@@ -1197,7 +1198,7 @@ ${lines.join("\n")}`;
           place(r.left, r.top);
         });
         const replay = attribute === "data-replay-add-order";
-        const dock = createEthanToolDock({ id: replay ? "replay" : "precheck", label: replay ? "回放" : "預檢", name: replay ? "回放加單" : "帳號預檢", version: replay ? "0.3.0" : "0.5.0", order: replay ? 20 : 10, colour, panel, collapse: $("[data-collapse]") });
+        const dock = createEthanToolDock({ id: replay ? "replay" : "precheck", label: replay ? "回放" : "預檢", name: replay ? "回放加單" : "帳號預檢", version: replay ? "0.3.1" : "0.5.0", order: replay ? 20 : 10, colour, panel, collapse: $("[data-collapse]") });
         const show = (message, error = false) => {
           dock.status(error, "phase1");
           const target = $("[data-status]");
@@ -1249,7 +1250,7 @@ ${lines.join("\n")}`;
       var chat2 = require_chat_runtime();
       var { problem, safeMessage } = require_util();
       var { mountPanel, gmAdapter } = require_panel();
-      var VERSION = "0.3.0";
+      var VERSION = "0.3.1";
       var STORE = Object.freeze({ config: "replay:config:v1", panelPosition: "replay:panel-position:v1" });
       async function initReplay(core2, jambo2, onFormalSuccess = async () => {
       }) {
@@ -2605,7 +2606,7 @@ ${config.codes.length} 個商品（${config.codes[0]}～${config.codes.at(-1)}�
       async function replaySnapshot(state, core2) {
         if (state.running || state.stop || !state.result?.canExport) fail("PHASE1", "回放尚無正式可匯出結果");
         const csv = core2.ordersCsv(state.result), source = identities(csv);
-        return { ...source, shopId: pageShopId(), sourceHash: await digest(csv), batchId: state.config.sessionId, sourceTool: "replay", sourceVersion: "0.3.0", snapshotFingerprint: await digest(JSON.stringify([source, csv])) };
+        return { ...source, shopId: pageShopId(), sourceHash: await digest(csv), batchId: state.config.sessionId, sourceTool: "replay", sourceVersion: "0.3.1", snapshotFingerprint: await digest(JSON.stringify([source, csv])) };
       }
       function mountPhase({ ui: ui2, getSnapshot, gm, automatic }) {
         const box = document.createElement("section");

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "publishedAt": "2026-12-25T03:11:46.646Z",
+  "publishedAt": "2026-12-26T07:03:44.055Z",
   "scripts": [
     {
       "id": "fb-inbox-finder",
@@ -96,11 +96,11 @@
       "id": "shopee-replay-add-order",
       "name": "Shopee 回放加單",
       "namespace": "local.shopee.replay-add-order",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "file": "scripts/shopee-replay-add-order.user.js",
-      "sha256": "7690492cd5bbf1a881795765b470067039133286b7ea10cdb63053c1ac5e16bf",
-      "bytes": 1203791,
-      "updatedAt": "2026-12-12T08:11:54.568Z"
+      "sha256": "cf3e58dff386048353cb26d497e8373d3cfeebcb91de0280deb82bf94a76c975",
+      "bytes": 1204278,
+      "updatedAt": "2026-12-26T07:03:44.055Z"
     },
     {
       "id": "shopee-settlement-notice",
