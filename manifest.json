@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "publishedAt": "2026-12-26T08:16:43.159Z",
+  "publishedAt": "2026-12-27T09:01:00.266Z",
   "scripts": [
     {
       "id": "fb-inbox-finder",
@@ -51,6 +51,26 @@
       "sha256": "630e0cadc09d4db926032ba7e7b2a5243dd89e932cc31023dc824af71ba4c7a7",
       "bytes": 66630,
       "updatedAt": "2026-11-01T04:34:45.080Z"
+    },
+    {
+      "id": "script-41b92a8e44560393d39b",
+      "name": "Shopee 聊聊一鍵收集",
+      "namespace": "local.shopee.chat-collect",
+      "version": "0.3.1",
+      "file": "scripts/script-41b92a8e44560393d39b.user.js",
+      "sha256": "0846bdb5d5559b434b107700ec4634a00ac0082b177868e7eff6e296f4ea5ba0",
+      "bytes": 29679,
+      "updatedAt": "2026-12-27T09:01:00.266Z"
+    },
+    {
+      "id": "script-c553d1d1c70cda59ccb6",
+      "name": "Shopee 聊聊回覆發送",
+      "namespace": "local.shopee.chat-reply-send",
+      "version": "0.1.1",
+      "file": "scripts/script-c553d1d1c70cda59ccb6.user.js",
+      "sha256": "9830616dc15b9451fdae3106d9d2d1079711a9c76f2aeec3117a0f18194ef380",
+      "bytes": 39512,
+      "updatedAt": "2026-12-27T09:01:00.266Z"
     },
     {
       "id": "script-e193c320d7ab41129abc",
