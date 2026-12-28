@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "publishedAt": "2026-12-27T09:01:00.266Z",
+  "publishedAt": "2026-12-28T14:03:12.030Z",
   "scripts": [
     {
       "id": "fb-inbox-finder",
@@ -66,11 +66,11 @@
       "id": "script-c553d1d1c70cda59ccb6",
       "name": "Shopee 聊聊回覆發送",
       "namespace": "local.shopee.chat-reply-send",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "file": "scripts/script-c553d1d1c70cda59ccb6.user.js",
-      "sha256": "9830616dc15b9451fdae3106d9d2d1079711a9c76f2aeec3117a0f18194ef380",
-      "bytes": 39512,
-      "updatedAt": "2026-12-27T09:01:00.266Z"
+      "sha256": "61c01dae2a4fe192fc0e8595520952af763fa668461d6291e34a31dd5b9869a5",
+      "bytes": 62542,
+      "updatedAt": "2026-12-28T14:03:12.030Z"
     },
     {
       "id": "script-e193c320d7ab41129abc",
@@ -96,11 +96,11 @@
       "id": "shopee-auto-detail-reply",
       "name": "Shopee 自動回覆明細",
       "namespace": "local.shopee.auto-reply-detail",
-      "version": "1.6.2",
+      "version": "1.6.3",
       "file": "scripts/shopee-auto-detail-reply.user.js",
-      "sha256": "1d8cf4f39993aaff309628b2d75a505670fe45d76025ef9cf5bfbe2cdfb5e70b",
-      "bytes": 164325,
-      "updatedAt": "2026-10-24T08:35:17.084Z"
+      "sha256": "04fb47230e94b2a8cc2f13d8466c7579bb4fba9cf0118fc1a772cb5e84e043a9",
+      "bytes": 192812,
+      "updatedAt": "2026-12-28T14:03:12.030Z"
     },
     {
       "id": "shopee-live-order-capture",
@@ -126,11 +126,11 @@
       "id": "shopee-settlement-notice",
       "name": "Shopee 多場結單通知",
       "namespace": "local.shopee.settlement-notice",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "file": "scripts/shopee-settlement-notice.user.js",
-      "sha256": "11b6b50379882c665a8a4d0c41a30af9d7db9bcd137a39bf95d2962496c3b847",
-      "bytes": 54365,
-      "updatedAt": "2026-10-24T08:35:17.084Z"
+      "sha256": "1eeb59cde990515febda42531bf693d7d664c3140f6b18310e82ecb8a366ffcc",
+      "bytes": 86530,
+      "updatedAt": "2026-12-28T14:03:12.030Z"
     },
     {
       "id": "shopee-unsettled-check",

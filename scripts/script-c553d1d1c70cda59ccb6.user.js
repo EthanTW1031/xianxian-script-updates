@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Shopee 聊聊回覆發送
 // @namespace    local.shopee.chat-reply-send
-// @version      0.1.1
+// @version      0.1.2
 // @description  匯入人工審核過的回覆表，照名單一位一位發。有新訊息、已有人回、輸入框有字的跳過；跳驗證就停。
 // @match        https://seller.shopee.tw/new-webchat/conversations*
 // @require      https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js
@@ -11,7 +11,7 @@
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
-// 搜尋、核對帳號、找送出按鈕的程式照搬「Shopee 自動回覆明細」1.6.2，其他是新寫的。
+// 搜尋、核對、點開對話用三支共用的 CHAT CORE；找送出按鈕照搬「Shopee 自動回覆明細」1.6.2，其他是新寫的。
 // 只發「送出」填「是」的列；同一位客人、同一段文字 30 天內不會發第二次。
 
 /* global GM_getValue, GM_setValue, GM_registerMenuCommand, ExcelJS, module */
@@ -53,7 +53,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
 (function chatReplySend() {
   'use strict';
 
-  const VERSION = '0.1.1';
+  const VERSION = '0.1.2';
   const SENT_KEY = 'chat-reply-send:sent:v1';
   const KEEP_MS = 30 * 24 * 3600 * 1000;
   const MAX_ROWS = 100, MAX_LENGTH = 2000, TRIAL_COUNT = 3;
@@ -63,7 +63,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
   const YES = new Set(['是', 'y', 'yes', '1', 'v', '✓', '✔', '○', 'ok']);
   const NO = new Set(['', '否', 'n', 'no', '0', 'x', '✗', '不要', '不發']);
 
-  function normalizeText(value) { return String(value ?? '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim(); }
+  function normalizeText(value) { return String(value ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim(); }
   function cleanMessage(value) { return String(value ?? '').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').trim(); }
   function compareIds(a, b) { const x = String(a), y = String(b); return x.length - y.length || (x < y ? -1 : x > y ? 1 : 0); }
   function hashString(value) {
@@ -74,6 +74,14 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
   /** 同一位客人、同一段文字只發一次，換一份表也一樣。 */
   function sentKey(account, message) { return `${account}\u001F${hashString(message)}-${message.length}`; }
   function fail(code, message) { const error = new Error(message); error.code = code; return error; }
+
+  /** 選填的「買家UID」：空白就不核對；填了就只能是正整數。 */
+  function parseBuyerUid(raw) {
+    const text = String(raw ?? '').trim().replace(/^="(.*)"$/, '$1');
+    if (!text) return '';
+    if (typeof raw === 'number' ? Number.isSafeInteger(raw) && raw > 0 : /^[1-9]\d*$/.test(text)) return text;
+    return null;
+  }
 
   function shopKind(text) {
     const head = String(text ?? '').trim().slice(0, 120);
@@ -100,12 +108,14 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
       if (typeof account !== 'string' || !account || account !== account.trim() || /\s/.test(account)) { errors.push(`第 ${line} 列：帳號空白或被 Excel 改過格式。`); return; }
       if (seen.has(account)) { errors.push(`第 ${line} 列：帳號和第 ${seen.get(account)} 列重複，一位只能一則。`); return; }
       seen.set(account, line);
+      const buyerUid = parseBuyerUid(get(r, '買家UID'));
+      if (buyerUid === null) { errors.push(`第 ${line} 列：「買家UID」格式不對，請填正整數或留空白。`); return; }
       if (!message) { errors.push(`第 ${line} 列：填了「是」但沒有回覆內容。`); return; }
       if (message.length > MAX_LENGTH) { errors.push(`第 ${line} 列：回覆超過 ${MAX_LENGTH} 字。`); return; }
       if (/寬限|待查|\{[^}]*\}|【[^】]*(?:填|待)[^】]*】/.test(message)) { errors.push(`第 ${line} 列：內容有「寬限」「待查」或還沒填完的地方，請改好。`); return; }
       const lastId = get(r, '最後訊息編號'), lastSeconds = Number(get(r, '最後訊息秒數'));
       if (typeof lastId !== 'string' || !/^\d{10,25}$/.test(lastId) || !Number.isSafeInteger(lastSeconds) || lastSeconds <= 0) { errors.push(`第 ${line} 列：最後訊息編號不見了或被 Excel 改過，沒辦法確認有沒有新訊息。`); return; }
-      items.push({ account, message, lastId, lastSeconds, kind: normalizeText(get(r, '分類')), key: sentKey(account, message) });
+      items.push({ account, buyerUid, message, lastId, lastSeconds, kind: normalizeText(get(r, '分類')), key: sentKey(account, message) });
     });
     if (items.length > MAX_ROWS) errors.push(`一次最多 ${MAX_ROWS} 位，這份有 ${items.length} 位。`);
     return { items, held, errors };
@@ -116,6 +126,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     const id = state?.conversationReducer?.currentConversationId;
     const talk = state?.entityReducer?.conversations?.[id], related = state?.messageReducer?.messagesRelatedMap?.[id];
     if (!talk || talk.to_name !== item.account || !related || !Array.isArray(related.all) || !related.all.length) return { wait: true };
+    if (item.buyerUid && String(talk.to_id) !== item.buyerUid) return { skip: '對話的買家 UID 和回覆表不同' };
     if (talk.is_blocked) return { skip: '這位客人已被封鎖' };
     const messages = related.all.map((mid) => state.entityReducer.messages?.[mid]).filter((m) => m && Number.isFinite(m.created_timestamp));
     if (messages.length !== related.all.length) return { wait: true };
@@ -143,17 +154,378 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
   function pruneSent(sent, now) { return Object.fromEntries(Object.entries(sent || {}).filter(([, r]) => r && now - r.at < KEEP_MS)); }
   function csv(rows) { return '\ufeff' + rows.map((r) => r.map((c) => `"${String(c ?? '').replace(/"/g, '""').replace(/^([=+\-@])/, "'$1")}"`).join(',')).join('\r\n'); }
 
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { parseTable, checkConversation, messageAppeared, sentKey, pruneSent, csv, shopKind, compareIds, KEEP_MS };
-    return;
+  /* CHAT CORE V1：明細、結單通知、回覆發送共用，三支的這一段要一字不差（tests/test_chat_core.cjs 會檢查），改一份就三份一起換。
+     做法對齊「Shopee 帳號預檢」0.5.0：看頁面自己的搜尋資料，不只看畫面。只負責找到買家、核對、點開對話；不填字、不送出。 */
+  function createChatCore({ fail, guard }) {
+    const PANELS = "[data-winlist-shopee],[data-settlement-notice],[data-chat-reply],[data-account-precheck],[data-replay-add-order],#xx-chat-collect,#ethan-tool-dock-v1";
+    const LIMITS = { input: 10000, ready: 30000, scope: 20000, query: 15000, message: 5000, open: 10000, retryDelay: 2000, poll: 100 };
+    // 這些是整個頁面有問題，換下一位也一樣會失敗，批次要停下來。
+    const PAGE_ERRORS = ["NETWORK", "SEARCH_INPUT", "SEARCH_NOT_READY", "SEARCH_SCOPE", "SEARCH_DATA", "STORE_CHANGED"];
+    // 搜尋框的提示字就是目前的搜尋範圍；商品搜尋框（「搜尋商品名稱」）不算。
+    const SCOPE_ALL = "搜尋全部", SCOPE_MENU = [SCOPE_ALL, "搜尋買家", "搜尋訊息", "搜尋訂單"];
+
+    const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+    const isId = (value) => typeof value === "string" && /^[0-9]+$/u.test(value) && BigInt(value) > 0n;
+    const isUid = (value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+    const clean = (value) => String(value ?? "").normalize("NFKC").replace(/\s+/gu, " ").trim();
+
+    function visible(element) {
+      if (!element || !document.contains(element)) return false;
+      const style = getComputedStyle(element), rect = element.getBoundingClientRect();
+      return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
+    }
+    const usable = (element) => visible(element) && !element.closest(PANELS);
+
+    function check(stop) {
+      guard(stop);
+      if (navigator.onLine === false) throw fail("NETWORK", "目前沒有網路，未送出；請等網路恢復後再繼續。");
+    }
+    async function waitFor(read, ms, stop, poll) {
+      const until = Date.now() + ms;
+      while (true) {
+        check(stop);
+        const value = read();
+        if (value) return value;
+        const left = until - Date.now();
+        if (left <= 0) return null;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(poll, left)));
+      }
+    }
+
+    // ── 頁面資料（React fiber → Redux store）──
+    function fiberOf(node) {
+      const key = Object.keys(node || {}).find((k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
+      return key ? node[key] : null;
+    }
+    function findStore(input = searchInput()) {
+      for (let node = input, n = 0; node && n < 12; n += 1, node = node.parentElement) {
+        for (let fiber = fiberOf(node), d = 0; fiber && d < 250; d += 1, fiber = fiber.return) {
+          const props = fiber.memoizedProps, store = props?.store || props?.value?.store;
+          if (typeof store?.getState !== "function" || typeof store.subscribe !== "function") continue;
+          const state = store.getState();
+          if (state?.searchReducer || state?.entityReducer) return store;
+        }
+      }
+      return null;
+    }
+    /** 這個節點（或外層元件）的資料裡有沒有符合的項目，用來確認畫面上這一列就是這位買家。 */
+    function boundTo(node, matches, maxDepth = 12) {
+      const scan = (value, level) => {
+        if (!isObject(value) || level > 2 || typeof value.getState === "function") return false;
+        if (matches(value)) return true;
+        return Object.keys(value).some((k) => !["store", "children", "ref"].includes(k) && isObject(value[k]) && scan(value[k], level + 1));
+      };
+      for (let fiber = fiberOf(node), d = 0; fiber && d < maxDepth; d += 1, fiber = fiber.return) if (scan(fiber.memoizedProps, 0)) return true;
+      return false;
+    }
+    function clickable(node) {
+      const key = Object.keys(node).find((k) => k.startsWith("__reactProps$"));
+      return typeof fiberOf(node)?.memoizedProps?.onClick === "function" || typeof node[key]?.onClick === "function" || typeof node.onclick === "function";
+    }
+
+    // ── 畫面 ──
+    function searchInputs() {
+      return [...document.querySelectorAll('input[placeholder*="搜尋"]')].filter((el) => SCOPE_MENU.includes(clean(el.placeholder)) && usable(el));
+    }
+    function searchInput() {
+      const found = searchInputs();
+      return found.length === 1 ? found[0] : null;
+    }
+    function setSearch(input, value) {
+      input.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      if (setter) setter.call(input, value);
+      else input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    /** 模擬一次滑鼠點擊。不可以傳 view：篡改猴的 window 是包裝物件，會讓事件建立失敗、整個沒點到。 */
+    function click(element, ratio = 0.5) {
+      element.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      const rect = element.getBoundingClientRect(), clientX = rect.left + rect.width * ratio, clientY = rect.top + rect.height / 2;
+      const top = document.elementFromPoint(clientX, clientY), target = top && (element.contains(top) || top.contains(element)) ? top : element;
+      const mouse = { bubbles: true, cancelable: true, composed: true, clientX, clientY, button: 0, buttons: 1, detail: 1 };
+      const pointer = { ...mouse, pointerId: 1, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: 0.5 };
+      const Pointer = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+      target.focus?.({ preventScroll: true });
+      for (const [name, Type, init] of [
+        ["pointerover", Pointer, pointer], ["mouseover", MouseEvent, mouse],
+        ["pointerdown", Pointer, pointer], ["mousedown", MouseEvent, mouse],
+        ["pointerup", Pointer, { ...pointer, buttons: 0 }], ["mouseup", MouseEvent, { ...mouse, buttons: 0 }],
+        ["click", MouseEvent, { ...mouse, buttons: 0 }],
+      ]) target.dispatchEvent(new Type(name, init));
+    }
+    const area = (element) => { const r = element.getBoundingClientRect(); return r.width * r.height; };
+    function resultColumn(input) {
+      const box = input.getBoundingClientRect();
+      for (let node = input.parentElement, d = 0; node && d < 10; d += 1, node = node.parentElement) {
+        const r = node.getBoundingClientRect();
+        if (r.width >= box.width && r.width <= 700 && r.height >= 180) return node;
+      }
+      return null;
+    }
+    /** 搜尋結果裡整列文字就是這個帳號的那一列。 */
+    function resultRow(account, input) {
+      const box = input.getBoundingClientRect(), rows = [];
+      for (const label of document.querySelectorAll("div,li,span,p")) {
+        if (clean(label.textContent) !== clean(account) || !usable(label)) continue;
+        let row = label;
+        while (row.parentElement) {
+          const r = row.getBoundingClientRect();
+          if (r.width >= 180 && r.height >= 32 && r.height <= 100) break;
+          row = row.parentElement;
+        }
+        const r = row.getBoundingClientRect();
+        if (clean(row.textContent) === clean(account) && r.left <= box.right + 80 && r.right >= box.left - 30 && r.top >= box.bottom - 10 && r.height >= 32 && r.height <= 100) rows.push(row);
+      }
+      return rows.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0] || null;
+    }
+    /** 右邊對話上方的帳號。 */
+    function headerShows(account, input) {
+      const box = input.getBoundingClientRect();
+      return [...document.querySelectorAll("div,span,p,h1,h2,h3")].some((el) => {
+        if (clean(el.textContent) !== clean(account) || !usable(el)) return false;
+        const r = el.getBoundingClientRect();
+        return r.left > box.right + 30 && r.top < 320;
+      });
+    }
+
+    // ── 搜尋範圍切到「搜尋全部」──
+    function nearSearch(node, input) {
+      const a = node.getBoundingClientRect(), b = input.getBoundingClientRect();
+      return a.left <= b.right + 80 && a.right >= b.left - 80 && a.top >= b.top - 50 && a.top <= b.bottom + 400;
+    }
+    function clickOwner(element) {
+      for (let node = element, d = 0; node && d < 4; d += 1, node = node.parentElement) {
+        if (node.matches('button,[role="button"],[role="option"],[role="menuitem"]') || clickable(node)) return node;
+      }
+      return null;
+    }
+    const unique = (items) => items.filter((item, i) => item && items.indexOf(item) === i);
+    function menuOptions() {
+      const texts = [...document.querySelectorAll('button,[role="option"],[role="menuitem"],li,span,div')].filter((el) => SCOPE_MENU.includes(clean(el.textContent)) && usable(el));
+      return unique(texts.map(clickOwner)).filter((option) => [...(option.parentElement?.children || [])].some((el) => el !== option && visible(el) && SCOPE_MENU.includes(clean(el.textContent))));
+    }
+    async function useAllScope(store, stop, limits) {
+      const input = searchInput();
+      if (!input) throw fail("SEARCH_INPUT", "找不到唯一的聊聊搜尋框，請確認頁面正常。");
+      if (clean(input.placeholder) === SCOPE_ALL) return input;
+      const before = searchState(store).searchFilter;
+      // 選單很慢：先出現在左上角，過幾秒才移到搜尋框下面，所以要等位置對了才點。
+      const allOption = () => {
+        const found = menuOptions().filter((el) => clean(el.textContent) === SCOPE_ALL && nearSearch(el, input));
+        return found.length === 1 ? found[0] : null;
+      };
+      let option = allOption();
+      if (!option) {
+        let triggers = [];
+        for (let node = input.parentElement, d = 0; node && d < 3 && !triggers.length; d += 1, node = node.parentElement) {
+          triggers = unique([...node.querySelectorAll('button,[role="button"],[aria-haspopup],svg')].map(clickOwner)).filter((el) => visible(el) && nearSearch(el, input));
+        }
+        const named = triggers.filter((el) => el.hasAttribute("aria-haspopup") || /搜尋|範圍|篩選/u.test(`${el.getAttribute("aria-label")} ${el.getAttribute("title")}`));
+        if (named.length === 1) triggers = named;
+        if (triggers.length !== 1) throw fail("SEARCH_SCOPE", "找不到搜尋範圍的選單，請人工切到「搜尋全部」後再試。");
+        click(triggers[0]);
+        option = await waitFor(allOption, limits.scope, stop, limits.poll);
+        if (!option) throw fail("SEARCH_SCOPE", "搜尋範圍的選單沒有打開，請人工切到「搜尋全部」後再試。");
+      }
+      click(option);
+      const switched = await waitFor(() => {
+        const current = searchInput();
+        return current && clean(current.placeholder) === SCOPE_ALL && !menuOptions().length && searchState(store).searchFilter !== before ? current : null;
+      }, limits.scope, stop, limits.poll);
+      if (!switched) throw fail("SEARCH_SCOPE", "搜尋範圍沒有切到「搜尋全部」，請人工切好再試。");
+      return switched;
+    }
+
+    // ── 搜尋一次 ──
+    function searchState(store) {
+      const s = store.getState()?.searchReducer;
+      if (!isObject(s) || typeof s.keyword !== "string" || !["string", "number"].includes(typeof s.searchFilter)) throw fail("SEARCH_DATA", "聊聊的搜尋資料格式和預期不同，未送出；請告訴 Claude。");
+      return s;
+    }
+    const branchOf = (s, name) => {
+      const b = s.searchResult?.[name];
+      return isObject(b) && typeof b.status === "string" && Array.isArray(b.results) ? b : null;
+    };
+    /** 只認「清空 → 這個帳號 → 結果重設 → 完成」走完的那一次，不會拿到上一位的結果。 */
+    function startSearch(input, store, account, stop) {
+      const filter = searchState(store).searchFilter;
+      let phase = "clear", expected = "", failure = null, active = true;
+      const user = { reset: false, rows: null, status: "" }, message = { reset: false, rows: null, status: "" };
+      function track(slot, branch) {
+        if (!branch) return;
+        slot.status = branch.status;
+        // 狀態變回空白＝新的搜尋開始了；這時可能已經有頁面自己併進來的 1 筆，要等 succeed 才算數。
+        if (branch.status === "") { slot.reset = true; slot.rows = null; }
+        else if (slot.reset && branch.status === "succeed") slot.rows = branch.results;
+      }
+      function look() {
+        if (!active || failure) return;
+        try {
+          check(stop);
+          if (searchInput() !== input) throw fail("SEARCH_UNRELIABLE", "搜尋框中途被替換，未送出。");
+          if (findStore(input) !== store) throw fail("STORE_CHANGED", "聊聊頁面中途重新載入，未送出；請重新整理頁面再繼續。");
+          if (input.value !== expected) throw fail("SEARCH_UNRELIABLE", "搜尋框的字中途被改動，未送出；發送時請不要操作聊聊。");
+          const s = searchState(store);
+          if (s.searchFilter !== filter) throw fail("SEARCH_UNRELIABLE", "搜尋範圍中途被改動，未送出；發送時請不要操作聊聊。");
+          if (phase === "clear") { if (s.keyword === "") phase = "cleared"; return; }
+          if (phase === "cleared" || (s.keyword === "" && !user.reset && !message.reset)) return;
+          if (s.keyword !== account) throw fail("SEARCH_UNRELIABLE", "搜尋的關鍵字中途被改動，未送出；發送時請不要操作聊聊。");
+          const userBranch = branchOf(s, "user");
+          if (!userBranch) throw fail("SEARCH_DATA", "聊聊的買家搜尋結果格式和預期不同，未送出；請告訴 Claude。");
+          track(user, userBranch);
+          track(message, branchOf(s, "message"));
+        } catch (error) { failure = error; }
+      }
+      const unsubscribe = store.subscribe(look);
+      const until = (read, ms, poll) => waitFor(() => { look(); if (failure) throw failure; return read(); }, ms, stop, poll);
+      return {
+        async run(onTyped, limits) {
+          setSearch(input, "");
+          if (!await until(() => phase === "cleared", limits.query, limits.poll)) return { timeout: "清空搜尋框後頁面沒有回應" };
+          phase = "typed"; expected = account;
+          setSearch(input, account);
+          onTyped();
+          if (await until(() => user.rows, limits.query, limits.poll)) return { rows: user.rows };
+          return { timeout: user.reset ? `搜尋已送出但一直沒完成（狀態：${user.status || "等待中"}）` : "頁面沒有開始搜尋" };
+        },
+        messages: async (limits) => (await until(() => message.rows, limits.message, limits.poll)) ? message.rows : null,
+        close() { active = false; unsubscribe?.(); },
+      };
+    }
+
+    // ── 核對 ──
+    function pickUser(rows, account, uid) {
+      const same = rows.filter((r) => isObject(r) && r.to_name === account);
+      if (!same.length) return null;
+      if (same.length > 1) throw fail("SEARCH_AMBIGUOUS", "搜尋到不只一筆完全相同的帳號，為避免發錯人未送出；請人工核對。");
+      if (uid && isUid(same[0].to_id) && String(same[0].to_id) !== uid) throw fail("UID_MISMATCH", "搜尋到同名帳號，但 UID 和名單不同，為避免發錯人未送出；請人工核對。");
+      if (same[0].is_blocked === true) throw fail("CHAT_BLOCKED", "聊聊已封鎖，未送出。");
+      return same[0];
+    }
+    /** 買家搜尋 0 筆時，改用「買家訊息」的結果。要 UID 相同，或是認得的那一則訊息編號，才算同一位。 */
+    function pickMessages(rows, account, uid, messageId) {
+      const same = rows.filter((r) => isObject(r) && r.to_name === account);
+      if (!same.length) return { note: "買家訊息也沒有同名的結果" };
+      if (uid && same.some((r) => isUid(r.to_id) && String(r.to_id) !== uid)) throw fail("UID_MISMATCH", "買家訊息裡有同名帳號，但 UID 和名單不同，為避免發錯人未送出；請人工核對。");
+      const known = uid ? same : same.filter((r) => r.message_id === messageId);
+      if (!known.length) return { note: "買家訊息有同名的結果，但對不到收集時的那一則" };
+      if (known.some((r) => !isUid(r.to_id) || !isId(r.message_id) || !isId(r.conversation_id))) return { note: "買家訊息的結果資料不完整" };
+      if (new Set(known.map((r) => `${r.conversation_id}/${r.to_id}`)).size !== 1) return { note: "買家訊息對到不只一個對話" };
+      return { rows: known };
+    }
+
+    // ── 點開並確認右邊真的是這位 ──
+    async function confirmOpened({ store, input, account, uid, target, again }, stop, limits) {
+      let why = "";
+      const read = () => {
+        const state = store.getState(), id = state?.conversationReducer?.currentConversationId, talk = state?.entityReducer?.conversations?.[id];
+        if (!isObject(talk) || talk.to_name !== account) { why = "右邊沒有切到這位的對話"; return null; }
+        if (uid && isUid(talk.to_id) && String(talk.to_id) !== uid) throw fail("UID_MISMATCH", "打開的對話 UID 和名單不同，為避免發錯人未送出；請人工核對。");
+        const knownUid = uid || (isUid(target.to_id) ? String(target.to_id) : "");
+        if (knownUid ? String(talk.to_id) !== knownUid : isId(target.id) && String(id) !== target.id) { why = "打開的對話和搜尋結果不是同一位"; return null; }
+        if (talk.is_blocked === true) throw fail("CHAT_BLOCKED", "點開對話後確認聊聊已封鎖，未送出。");
+        if (talk.is_blocked !== false && target.is_blocked !== false) { why = "讀不到這位有沒有被封鎖"; return null; }
+        const current = searchInput() || input;
+        if (!document.contains(current) || !headerShows(account, current)) { why = "右邊上方的帳號對不起來"; return null; }
+        return { id: String(id), toId: talk.to_id };
+      };
+      let opened = await waitFor(read, limits.open * 0.4, stop, limits.poll);
+      if (!opened) { again?.(); opened = await waitFor(read, limits.open * 0.6, stop, limits.poll); }
+      if (!opened) throw fail("CHAT_OPEN_UNVERIFIED", `點了搜尋結果，但${why}`);
+      return {
+        store, ...opened,
+        /** 填字前、按送出前再問一次：右邊還是不是這位。 */
+        isCurrent() {
+          const state = store.getState(), talk = state?.entityReducer?.conversations?.[opened.id], current = searchInput();
+          return String(state?.conversationReducer?.currentConversationId) === opened.id && isObject(talk) && talk.to_name === account
+            && String(talk.to_id) === String(opened.toId) && talk.is_blocked !== true && Boolean(current) && headerShows(account, current);
+        },
+      };
+    }
+    function userNode(input, target, account) {
+      const matches = (v) => v.to_name === account && (target.id == null || v.id === target.id) && (!isUid(target.to_id) || v.to_id === target.to_id);
+      const nodes = [...(resultColumn(input)?.querySelectorAll("div,li,span,p") || [])].filter((el) => clean(el.textContent) === clean(account) && usable(el) && boundTo(el, matches));
+      return nodes.sort((a, b) => area(a) - area(b))[0] || resultRow(account, input);
+    }
+    function messageNode(input, rows) {
+      const matches = (v) => rows.some((r) => v.message_id === r.message_id && v.conversation_id === r.conversation_id && v.to_name === r.to_name && v.to_id === r.to_id);
+      const nodes = [...(resultColumn(input)?.querySelectorAll("div,li,span,p,button") || [])].filter((el) => usable(el) && !el.closest('a,input,textarea,[contenteditable="true"]') && clickable(el) && boundTo(el, matches, el.matches("button") ? 1 : 12));
+      // 取最外層的那一列，才不會點到列裡面的頭像或小按鈕。
+      return nodes.find((el) => !nodes.some((other) => other !== el && other.contains(el))) || null;
+    }
+
+    async function searchOnce({ store, account, uid, messageId, stop, onStage, limits }) {
+      const input = await useAllScope(store, stop, limits), session = startSearch(input, store, account, stop);
+      const open = (node, target, again) => {
+        check(stop);
+        session.close();
+        onStage("RESULT_FOUND");
+        click(node);
+        onStage("RESULT_LABEL_CLICKED");
+        return confirmOpened({ store, input, account, uid, target, again }, stop, limits);
+      };
+      try {
+        const found = await session.run(() => onStage("SEARCH_TYPED"), limits);
+        if (found.timeout) return { code: "SEARCH_UNFINISHED", note: found.timeout };
+        const target = pickUser(found.rows, account, uid);
+        if (target) {
+          // 結果資料比畫面早一步出來，等這一列畫好。
+          const node = await waitFor(() => userNode(input, target, account), limits.message, stop, limits.poll);
+          if (!node) throw fail("CHAT_OPEN_UNVERIFIED", "搜尋到這位，但畫面上找不到可以點的結果");
+          return { opened: await open(node, target, () => {
+            const row = resultRow(account, input);
+            if (row) { click(row, 0.2); onStage("RESULT_ROW_CLICKED"); }
+          }) };
+        }
+        const none = found.rows.length ? `買家搜尋有 ${found.rows.length} 筆部分相符、沒有完全相同的帳號` : "買家搜尋 0 筆";
+        if (!uid && !messageId) return { code: "SEARCH_UNCONFIRMED", note: `${none}；名單沒有這位的 UID，不能改用買家訊息核對` };
+        const rows = await session.messages(limits);
+        if (!rows) return { code: "SEARCH_UNCONFIRMED", note: `${none}；買家訊息的搜尋沒有完成` };
+        const picked = pickMessages(rows, account, uid, messageId);
+        if (!picked.rows) return { code: "SEARCH_UNCONFIRMED", note: `${none}；${picked.note}` };
+        const node = await waitFor(() => messageNode(input, picked.rows), limits.message, stop, limits.poll);
+        if (!node) return { code: "SEARCH_UNCONFIRMED", note: `${none}；買家訊息有這位，但畫面上找不到可以點的結果` };
+        onStage("FOUND_BY_MESSAGE");
+        return { opened: await open(node, { id: picked.rows[0].conversation_id, to_id: picked.rows[0].to_id }) };
+      } catch (error) {
+        if (error?.code !== "CHAT_OPEN_UNVERIFIED") throw error;
+        return { code: error.code, note: error.message };
+      } finally { session.close(); }
+    }
+
+    /**
+     * 找到買家並點開對話。沒有完全相同的結果、逾時或沒點開，會清空、等 2 秒再搜一次；帳號重複、UID 不同、已封鎖不重試。
+     * 讀不到頁面資料時回傳 null，由呼叫的腳本決定要不要用舊的看畫面方式。
+     */
+    async function openBuyer({ account, uid = "", messageId = "", stop, onStage = () => {}, limits: custom = {} }) {
+      const limits = { ...LIMITS, ...custom };
+      const input = await waitFor(searchInput, limits.input, stop, limits.poll);
+      if (!input) throw fail("SEARCH_INPUT", searchInputs().length > 1 ? "找到不只一個聊聊搜尋框，請重新整理頁面。" : "找不到聊聊的搜尋框，請確認頁面正常。");
+      const store = findStore(input);
+      if (!store) return null;
+      const ready = await waitFor(() => { const s = store.getState()?.searchReducer; return isObject(s) && branchOf(s, "user"); }, limits.ready, stop, limits.poll);
+      if (!ready) throw fail("SEARCH_NOT_READY", "聊聊的搜尋功能一直沒有載入好；請按 F5 重新整理，等約 20 秒再繼續。");
+      const buyer = { store, account: String(account ?? "").trim(), uid: /^[1-9][0-9]*$/u.test(String(uid ?? "")) ? String(uid) : "", messageId: String(messageId ?? ""), stop, onStage, limits };
+      const first = await searchOnce(buyer);
+      if (first.opened) return first.opened;
+      onStage("SEARCH_RETRY");
+      const box = searchInput();
+      if (box) setSearch(box, "");
+      const resume = Date.now() + limits.retryDelay;
+      await waitFor(() => Date.now() >= resume, limits.retryDelay + limits.poll, stop, limits.poll);
+      const second = await searchOnce(buyer);
+      if (second.opened) return second.opened;
+      const ending = second.code === "CHAT_OPEN_UNVERIFIED" ? "為避免發錯人未送出；請人工核對。" : "搜尋未確認，未送出；請人工核對，不能據此認定帳號不存在。";
+      throw fail(second.code, `${second.note}（已自動重搜 1 次${first.note === second.note ? "，結果一樣" : `；第一次：${first.note}`}）。${ending}`);
+    }
+    return { openBuyer, findStore, PANELS, PAGE_ERRORS };
   }
+  /* END CHAT CORE V1 */
 
   // ── 照搬明細腳本 1.6.2 ───────────────────────────────
   const CHAT_SELECTORS = Object.freeze({
-    searchInputs: [
-      'input[placeholder="搜尋全部"]',
-      'input[placeholder*="搜尋"]',
-    ],
     composers: [
       'textarea[placeholder="輸入文字"]',
       'textarea[placeholder*="輸入"]',
@@ -271,7 +643,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
       .filter(
         (element) =>
           visible(element) &&
-          !element.closest('[data-winlist-shopee="1"],[data-chat-reply="1"],#xx-chat-collect') &&
+          !element.closest(chat.PANELS) &&
           element.getAttribute("aria-disabled") !== "true" &&
           !element.hasAttribute("disabled"),
       )
@@ -365,85 +737,15 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     target.dispatchEvent(new MouseEvent("click", { ...mouseInit, buttons: 0 }));
   }
 
-  function exactSearchResult(account, searchInput) {
-    const inputRect = searchInput.getBoundingClientRect();
-    const candidates = [...document.querySelectorAll("div,li,span,p")]
-      .filter(
-        (element) =>
-          visible(element) &&
-          !element.closest('[data-winlist-shopee="1"],[data-chat-reply="1"],#xx-chat-collect') &&
-          normalizeText(element.textContent) === account,
-      )
-      .map((label) => {
-        let row = label;
-        while (row.parentElement) {
-          const rect = row.getBoundingClientRect();
-          if (rect.width >= 180 && rect.height >= 32 && rect.height <= 100) break;
-          row = row.parentElement;
-        }
-        return { row, label };
-      })
-      .sort((left, right) => {
-        const leftRect = left.label.getBoundingClientRect();
-        const rightRect = right.label.getBoundingClientRect();
-        return (
-          leftRect.width * leftRect.height -
-          rightRect.width * rightRect.height
-        );
-      })
-      .filter(
-        (candidate, index, items) =>
-          items.findIndex((item) => item.row === candidate.row) === index,
-      )
-      .filter((candidate) => {
-        const rect = candidate.row.getBoundingClientRect();
-        return (
-          normalizeText(candidate.row.textContent) === account &&
-          rect.left <= inputRect.right + 80 &&
-          rect.right >= inputRect.left - 30 &&
-          rect.top >= inputRect.bottom - 10 &&
-          rect.height >= 32 &&
-          rect.height <= 100
-        );
-      })
-      .sort(
-        (left, right) =>
-          left.row.getBoundingClientRect().top -
-          right.row.getBoundingClientRect().top,
-      );
-    return candidates[0] || null;
-  }
-
-  function exactConversationHeader(account, searchInput) {
-    const inputRect = searchInput.getBoundingClientRect();
-    return [...document.querySelectorAll("div,span,p,h1,h2,h3")]
-      .filter(
-        (element) =>
-          visible(element) &&
-          normalizeText(element.textContent) === account &&
-          element.getBoundingClientRect().left > inputRect.right + 30 &&
-          element.getBoundingClientRect().top < 320,
-      )[0] || null;
-  }
-
   // ── 照搬到這裡 ──────────────────────────────────────
 
-  if (document.querySelector('[data-chat-reply]')) return; // 同一頁裝了兩份時只跑一份
-  let store = null;
-  function findStore() {
-    if (store) return store;
-    for (const node of document.querySelectorAll('input, textarea')) {
-      const key = Object.keys(node).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-      let fiber = key ? node[key] : null;
-      for (let d = 0; fiber && d < 250; d++, fiber = fiber.return) {
-        const p = fiber.memoizedProps, s = p?.store || p?.value?.store;
-        if (!s || typeof s.getState !== 'function') continue;
-        const state = s.getState();
-        if (state?.conversationReducer && state?.messageReducer && state?.entityReducer) { store = s; return s; }
-      }
-    }
-    return null;
-  }
+  const chat = createChatCore({
+    fail,
+    guard(stop) {
+      if (stop?.()) throw fail('STOPPED', '已按停止');
+      if (detectSecurityChallenge()) throw fail('SECURITY_CHALLENGE', '蝦皮跳出驗證');
+    },
+  });
 
   const composerText = (el) => (el instanceof HTMLTextAreaElement ? el.value : el.innerText);
   function fillComposer(el, text) {
@@ -453,27 +755,26 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: text ? 'insertText' : 'deleteContentBackward', data: text || null }));
   }
 
-  /** 搜尋帳號、點開、核對右側帳號。做法和明細腳本 1.6.2 相同。 */
-  async function openChat(item, stop) {
-    const input = await waitFor(() => firstVisible(CHAT_SELECTORS.searchInputs), 10000, stop);
-    if (!input) throw fail('SEARCH_INPUT', '找不到「搜尋全部」輸入框');
-    input.focus(); setNativeValue(input, ''); setNativeValue(input, item.account);
-    const result = await waitFor(() => {
-      if (navigator.onLine === false || !document.contains(input) || normalizeText(input.value) !== item.account) throw fail('SEARCH_CHANGED', '搜尋框或網路中途變動');
-      return exactSearchResult(item.account, input);
-    }, 20000, stop);
-    if (!result) throw fail('NOT_FOUND', '20 秒內沒有搜到完全相同的帳號');
-    const opened = () => exactConversationHeader(item.account, input);
-    activateElement(result.label);
-    let ok = await waitFor(opened, 2500, stop);
-    if (!ok) { activateElement(result.row, 0.2); ok = await waitFor(opened, 3500, stop); }
-    if (!ok) throw fail('HEADER', '右邊開的對話和帳號對不起來');
+  const FINISH_FIRST = '後面的還沒處理，排除後重新打勾再按一次發送就會接著發。';
+  /** 換下一位也一樣會失敗的問題，要整批停下來；回傳 null 就繼續下一位。timeouts＝連續幾位搜尋沒完成。 */
+  function stopReason(error, timeouts) {
+    if (error.code === 'SECURITY_CHALLENGE') return '蝦皮跳出驗證，已停止。請真人處理完，確認聊聊正常再繼續。';
+    if (error.code === 'STOPPED' || /緊急停止/.test(error.message)) return '已停止。';
+    if (error.code === 'STORE' || chat.PAGE_ERRORS.includes(error.code)) return `頁面有問題，已停止：${error.message}\n${FINISH_FIRST}`;
+    if (timeouts >= 3) return `連續 ${timeouts} 位搜尋都沒完成，已停止。請看聊聊的搜尋正不正常。\n${FINISH_FIRST}`;
+    return null;
   }
 
-  async function sendOne(item, stop, beforeClick) {
-    const s = findStore();
-    if (!s) throw fail('STORE', '讀不到聊聊資料，請重新整理頁面');
-    await openChat(item, stop);
+  async function sendOne(item, stop, beforeClick, limits = {}) {
+    let opened = null;
+    try {
+      opened = await chat.openBuyer({ account: item.account, uid: item.buyerUid, messageId: item.lastId, stop, limits });
+    } catch (error) {
+      if (error.code === 'CHAT_BLOCKED') throw fail('SKIP', '這位客人已被封鎖');
+      throw error;
+    }
+    if (!opened) throw fail('STORE', '讀不到聊聊資料，請重新整理頁面');
+    const s = opened.store;
     let checked = null;
     await waitFor(() => { checked = checkConversation(s.getState(), item); return !checked.wait; }, 10000, stop);
     if (!checked || checked.wait) throw fail('LOADING', '對話 10 秒內沒有載入完');
@@ -481,6 +782,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     const composer = await waitFor(() => firstVisible(CHAT_SELECTORS.composers), 8000, stop);
     if (!composer) throw fail('COMPOSER', '找不到訊息輸入框');
     if (normalizeText(composerText(composer))) throw fail('SKIP', '輸入框裡已經有打到一半的字');
+    if (!opened.isCurrent()) throw fail('SWITCHED', '填字前對話被切走');
     fillComposer(composer, item.message);
     let clicked = false;
     try {
@@ -492,7 +794,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
       if (stop()) throw fail('STOPPED', '已按停止');
       if (detectSecurityChallenge()) throw fail('SECURITY_CHALLENGE', '蝦皮跳出驗證');
       if (again.skip) throw fail('SKIP', again.skip);
-      if (again.wait || again.id !== checked.id) throw fail('SWITCHED', '送出前對話被切走');
+      if (again.wait || again.id !== checked.id || !opened.isCurrent()) throw fail('SWITCHED', '送出前對話被切走');
       if (cleanMessage(composerText(composer)) !== item.message) throw fail('TEXT', '輸入框的文字和回覆表不一樣');
       beforeClick();
       clicked = true;
@@ -500,9 +802,15 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     } finally {
       if (!clicked && document.contains(composer) && cleanMessage(composerText(composer)) === item.message) fillComposer(composer, '');
     }
-    const seen = await waitFor(() => messageAppeared(s.getState(), checked.id, item), 12000, () => false);
+    const seen = await waitFor(() => messageAppeared(s.getState(), checked.id, item), limits.confirm ?? 12000, () => false);
     if (!seen) throw fail('UNCONFIRMED', '按了送出，但對話裡沒看到這則，請人工確認');
   }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { VERSION, parseTable, checkConversation, messageAppeared, sentKey, pruneSent, csv, shopKind, compareIds, KEEP_MS, sendOne, findStore: chat.findStore, stopReason };
+    return;
+  }
+  if (document.querySelector('[data-chat-reply]')) return; // 同一頁裝了兩份時只跑一份
 
   // ── 面板 ────────────────────────────────────────────
   const host = document.createElement('div');
@@ -618,7 +926,7 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
     const queue = pending().slice(0, limit);
     if (!queue.length) return;
     running = true; stopping = false; dock?.setBadge({ running: true, start: true, reset: true, done: 0, total: queue.length });
-    let ok = 0, skipped = 0, unsure = 0, stopText = '';
+    let ok = 0, skipped = 0, unsure = 0, timeouts = 0, stopText = '';
     const mark = (item, status) => { sent = { ...pruneSent(GM_getValue(SENT_KEY, {}), Date.now()), [item.key]: { account: item.account, status, at: Date.now() } }; GM_setValue(SENT_KEY, sent); };
     try {
       for (let n = 0; n < queue.length; n++) {
@@ -631,17 +939,19 @@ function createEthanToolDock({id,label,name,version,order,colour,panel,collapse,
         dock?.setBadge({ running: true, done: n + 1, total: queue.length });
         try {
           await sendOne(item, () => stopping, () => mark(item, 'uncertain'));
-          mark(item, 'sent'); ok++;
+          mark(item, 'sent'); ok++; timeouts = 0;
         } catch (error) {
-          if (['SECURITY_CHALLENGE', 'STOPPED'].includes(error.code) || /緊急停止/.test(error.message)) throw error;
+          timeouts = error.code === 'SEARCH_UNFINISHED' ? timeouts + 1 : 0;
+          stopText = stopReason(error, timeouts) || '';
           if (sent[item.key]) unsure++;
-          else { item.note = `${error.code === 'SKIP' ? '跳過' : '沒發'}：${error.message || error}`; item.skipped = error.code === 'SKIP'; skipped++; }
+          else if (!stopText) { item.note = `${error.code === 'SKIP' ? '跳過' : '沒發'}：${error.message || error}`; item.skipped = error.code === 'SKIP'; skipped++; }
         }
+        if (stopText) break;
         current = -1; render();
         if (n < queue.length - 1) await pause((DELAY.min + Math.random() * (DELAY.max - DELAY.min)) * 1000, `已處理 ${n + 1}／${queue.length}`);
       }
     } catch (error) {
-      stopText = error.code === 'SECURITY_CHALLENGE' ? '蝦皮跳出驗證，已停止。請真人處理完，確認聊聊正常再繼續。' : '已停止。';
+      stopText = stopReason(error, 0) || `程式出錯，已停止：${error.message || error}`;
     } finally {
       running = false; current = -1; agree.checked = false;
       dock?.setBadge({ running: false, outcome: stopText ? 'stopped' : unsure || skipped ? 'failed' : 'complete' });
